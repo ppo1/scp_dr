@@ -391,54 +391,54 @@ class CPModel:
                 logits1, past_key_values1 = self.model_forward(self.model1, **input_ids1)
                 logits2, past_key_values2 = self.model_forward(self.model2, **input_ids2)
 
-                # Combine logits using optimized weights
-                if step_count % step_solve == 0 or b0 is None:
-                    b0, b1, b2 = self.solve_optimization(logits1, logits2, path_logprob1, path_logprob2, grid_size)
+            # Combine logits using optimized weights
+            if step_count % step_solve == 0 or b0 is None:
+                b0, b1, b2 = self.solve_optimization(logits1, logits2, path_logprob1, path_logprob2, grid_size)
 
-                # Next token selection
-                next_token_logits = self._get_logits(b0, b1, b2, logits1, logits2)
-                if do_sample:
-                    next_token_logits = logits_warper(input_ids, next_token_logits)
-                    probabilities = F.softmax(next_token_logits, dim=-1)
-                    next_tokens = torch.multinomial(probabilities, num_samples=1).squeeze(1)
-                else:
-                    next_tokens = torch.argmax(next_token_logits, dim=-1)
+            # Next token selection
+            next_token_logits = self._get_logits(b0, b1, b2, logits1, logits2)
+            if do_sample:
+                next_token_logits = logits_warper(input_ids, next_token_logits)
+                probabilities = F.softmax(next_token_logits, dim=-1)
+                next_tokens = torch.multinomial(probabilities, num_samples=1).squeeze(1)
+            else:
+                next_tokens = torch.argmax(next_token_logits, dim=-1)
 
-                # Handle EOS tokens and update unfinished sequences
-                if eos_token_id is not None:
-                    is_eos_token = next_tokens.unsqueeze(-1) == torch.tensor(eos_token_id_list, device=next_tokens.device)
-                    is_eos_token = is_eos_token.any(dim=-1)
-                    next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
-                    unfinished_sequences = unfinished_sequences * (~is_eos_token).long()
+            # Handle EOS tokens and update unfinished sequences
+            if eos_token_id is not None:
+                is_eos_token = next_tokens.unsqueeze(-1) == torch.tensor(eos_token_id_list, device=next_tokens.device)
+                is_eos_token = is_eos_token.any(dim=-1)
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+                unfinished_sequences = unfinished_sequences * (~is_eos_token).long()
 
-                # Update sequences
-                input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
-                attention_mask = torch.cat([attention_mask, attention_mask.new_ones((attention_mask.shape[0], 1))], dim=-1)
-                model_kwargs["cache_position"] = model_kwargs["cache_position"][-1:] + 1
+            # Update sequences
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            attention_mask = torch.cat([attention_mask, attention_mask.new_ones((attention_mask.shape[0], 1))], dim=-1)
+            model_kwargs["cache_position"] = model_kwargs["cache_position"][-1:] + 1
 
-                # Update path log probabilities
-                path_logprob1 += logits1.gather(-1, next_tokens.unsqueeze(-1))
-                path_logprob2 += logits2.gather(-1, next_tokens.unsqueeze(-1))
+            # Update path log probabilities
+            path_logprob1 += logits1.gather(-1, next_tokens.unsqueeze(-1))
+            path_logprob2 += logits2.gather(-1, next_tokens.unsqueeze(-1))
 
-                if logits_list is not None:
-                    logits_list.append(next_token_logits.cpu())
+            if logits_list is not None:
+                logits_list.append(next_token_logits.cpu())
 
-                # Check stopping conditions
-                stop = stopping_criteria(input_ids, None)
-                unfinished_sequences = unfinished_sequences & (~stop).long()
-                this_peer_finished = unfinished_sequences.max() == 0
+            # Check stopping conditions
+            stop = stopping_criteria(input_ids, None)
+            unfinished_sequences = unfinished_sequences & (~stop).long()
+            this_peer_finished = unfinished_sequences.max() == 0
 
-                # Verbose logging of progress
-                if self.verbose:
-                    elapsed_time = time.time() - start_time
-                    total_tokens_generated = input_ids.shape[1] - prompt_len
-                    print(
-                        f"Step {step_count + 1}: Generated {total_tokens_generated} tokens "
-                        f"in {elapsed_time:.2f} seconds."
-                    )
+            # Verbose logging of progress
+            if self.verbose:
+                elapsed_time = time.time() - start_time
+                total_tokens_generated = input_ids.shape[1] - prompt_len
+                print(
+                    f"Step {step_count + 1}: Generated {total_tokens_generated} tokens "
+                    f"in {elapsed_time:.2f} seconds."
+                )
 
-                step_count += 1
-                del logits1, logits2
+            step_count += 1
+            del logits1, logits2
 
         if self.verbose:
             total_elapsed_time = time.time() - start_time
