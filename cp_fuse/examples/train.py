@@ -191,6 +191,7 @@ def create_training_args(args, output_dir, max_steps):
         optim="adamw_bnb_8bit",
         seed=args.seed,
         warmup_steps=50,
+        max_grad_norm=0.3,
     )
 
 
