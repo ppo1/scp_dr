@@ -19,6 +19,9 @@ from transformers.generation.stopping_criteria import (
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+def rlogits(logits):
+    m = torch.mean(logits, dim=-1, keepdim=True)
+    return logits - m
 
 class CPModel:
     """CP-Fuse Model for text generation using two language models.
@@ -44,6 +47,7 @@ class CPModel:
         grid_size: int = 10,
         verbose: bool = False,
         fixed_coef: Optional[float] = None,
+        use_relative_probs: bool = False,
         step_solve: int = 1,
         device: Optional[torch.device] = None,
     ) -> None:
@@ -63,6 +67,8 @@ class CPModel:
         self.grid_size = grid_size
         self.verbose = verbose
         self.fixed_coef = fixed_coef
+        self.use_relative_probs = use_relative_probs
+        self.use_minimum = use_minimum
         self.step_solve = step_solve
 
         # Device management
@@ -555,16 +561,29 @@ class CPModel:
             # b0 has shape [batch_size, 1, 1], expand if necessary
             if b0.dim() == 2:
                 b0 = b0.unsqueeze(1)  # [batch_size, 1, 1]
-            combined_logits = b0 + b1 * logits1 + b2 * logits2  # [batch_size, grid_size^2, vocab_size]
+
+            if self.use_relative_probs:
+                logits1 = rlogits(logits1)
+                logits2 = rlogits(logits2)
+            if use_minimum:
+                combined_logits = torch.minimum(b1 * logits1, b2 * logits2)
+            else:
+                combined_logits = b0 + b1 * logits1 + b2 * logits2  # [batch_size, grid_size^2, vocab_size]
         else:
             # Main loop case
             # Ensure b0, b1, b2 have shape [batch_size]
             b0 = b0.squeeze(-1)  # [batch_size]
             b1 = b1.squeeze(-1)  # [batch_size]
             b2 = b2.squeeze(-1)  # [batch_size]
-            combined_logits = (
-                b0.unsqueeze(-1) + b1.unsqueeze(-1) * logits1 + b2.unsqueeze(-1) * logits2
-            )  # [batch_size, vocab_size]
+            if self.use_relative_probs:
+                logits1 = rlogits(logits1)
+                logits2 = rlogits(logits2)
+            if use_minimum:
+                combined_logits = torch.minimum(b1.unsqueeze(-1) * logits1, b2.unsqueeze(-1) * logits2)
+            else:
+                combined_logits = (
+                    b0.unsqueeze(-1) + b1.unsqueeze(-1) * logits1 + b2.unsqueeze(-1) * logits2
+                )  # [batch_size, vocab_size]
         # combined_logits = combined_logits - torch.logsumexp(combined_logits, dim=-1, keepdim=True)
         return combined_logits
 

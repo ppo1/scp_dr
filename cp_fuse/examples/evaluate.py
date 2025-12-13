@@ -24,6 +24,9 @@ def parse_arguments():
     parser.add_argument("--batch_size", type=int, default=32, help="Batch size for evaluation")
     parser.add_argument("--grid_size", type=int, default=10, help="Grid size for grid search in CPModel")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
+    parser.add_argument("--fixed_coef", type=float, default=None, help="ficed coef for the first model")
+    parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
+    parser.add_argument("--use_minimum", action="store_true", help="use minimum as the aggregation function instead of weighted average")
     return parser.parse_args()
 
 
@@ -60,6 +63,9 @@ def load_models(args, tokenizer):
                 model2=model2,
                 grid_size=args.grid_size,
                 verbose=args.verbose,
+                fixed_coef=args.fixed_coef,
+                use_relative_probs=args.use_relative_probs,
+                use_minimum=args.use_minimum,
             ),
             model_name,
         )
