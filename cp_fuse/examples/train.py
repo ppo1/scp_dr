@@ -151,6 +151,7 @@ def init_model(args, tokenizer):
             task_type="CAUSAL_LM",
         )
 
+        model.enable_input_require_grads()
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
 
