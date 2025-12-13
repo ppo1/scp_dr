@@ -128,22 +128,34 @@ def prepare_datasets(datasets, tokenizer, args):
 
 
 def init_model(args, tokenizer):
-    """
-    Initializes the language model with optional quantization (LoRA).
-    """
-    if args.quantize:
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model_checkpoint,
-            trust_remote_code=True,
-            device_map="auto",
-            load_in_8bit=True,
-        )
-        peft_config = LoraConfig(lora_alpha=16, lora_dropout=0.1, r=64, bias="none", task_type="CAUSAL_LM")
-        model.add_adapter(peft_config, adapter_name="adapter_1")
-    else:
-        model = AutoModelForCausalLM.from_pretrained(args.model_checkpoint, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_checkpoint,
+        trust_remote_code=True,
+        device_map={"": 0},
+        load_in_8bit=args.quantize,
+    )
+
     model.resize_token_embeddings(len(tokenizer))
+    model.get_input_embeddings().weight.requires_grad = False
+
+    model.config.use_cache = False
+    model.gradient_checkpointing_enable()
+
+    if args.quantize:
+        peft_config = LoraConfig(
+            r=16,
+            lora_alpha=32,
+            lora_dropout=0.1,
+            target_modules=["q_proj", "v_proj"],
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+
+        model = get_peft_model(model, peft_config)
+        model.print_trainable_parameters()
+
     return model
+
 
 
 def create_training_args(args, output_dir, max_steps):
@@ -191,7 +203,7 @@ def main():
     output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}"
     training_args = create_training_args(args, output_dir, max_steps)
     trainer = Trainer(
-        model=model.half(),
+        model=model,
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=validation_dataset,
