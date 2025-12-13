@@ -106,7 +106,10 @@ def main():
     args = parse_arguments()
 
     # Set up evaluation directory
-    eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_evaluation")
+    avg_type = "minimum" if args.use_minimum else "geometric"
+    prob_type = "relative" if args.use_relative_probs else "raw"
+    coef_type = "adaptive" if args.fixed_coef is None else "fixed_" + str(args.fixed_coef).replace(".","") 
+    eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_{prob_type}_{avg_type}_{coef_type}_evaluation")
     os.makedirs(eval_dir, exist_ok=True)
 
     # Initialize tokenizer
