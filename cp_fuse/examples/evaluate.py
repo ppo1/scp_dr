@@ -28,18 +28,13 @@ def parse_arguments():
 
 
 def init_tokenizer(model_checkpoint):
-    """
-    Initializes the tokenizer with special tokens added.
-    """
     tokenizer = AutoTokenizer.from_pretrained(
         model_checkpoint,
-        torch_dtype="auto",
-        cache_dir=DATA_DIR_CACHE,
-        trust_remote_code=True,
+        trust_remote_code=True
     )
-    special_tokens_dict = {"sep_token": "[SEP]", "pad_token": "[PAD]"}
-    tokenizer.add_special_tokens(special_tokens_dict)
-    print("Special tokens:", tokenizer.special_tokens_map)
+    # Do NOT add special tokens if the checkpoint was trained without them
+    # tokenizer.add_special_tokens({"sep_token": "[SEP]", "pad_token": "[PAD]"})
+    print("Tokenizer vocab size:", len(tokenizer))
     return tokenizer
 
 

@@ -91,9 +91,10 @@ def init_tokenizer(model_checkpoint):
         use_cache=True,
         trust_remote_code=True,
     )
-    special_tokens_dict = {"sep_token": "[SEP]", "pad_token": "[PAD]"}
-    tokenizer.add_special_tokens(special_tokens_dict)
-    print("Special tokens:", tokenizer.special_tokens_map)
+    tokenizer.pad_token = tokenizer.eos_token
+    # special_tokens_dict = {"sep_token": "[SEP]", "pad_token": "[PAD]"}
+    # tokenizer.add_special_tokens(special_tokens_dict)
+    # print("Special tokens:", tokenizer.special_tokens_map)
     return tokenizer
 
 
