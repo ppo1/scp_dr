@@ -3,7 +3,7 @@ import argparse
 from examples.config import DATA_DIR_CACHE
 from examples.data import ConstantLengthDataset, DatasetLoader, ensure_directories
 from examples.utils import chars_token_ratio, get_total_tokens
-from peft import LoraConfig
+from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
 
 
