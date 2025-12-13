@@ -7,6 +7,7 @@ import torch
 from examples.utils import keep_question_answer, print_gpu_utilization, split_text
 from torch.utils.data import DataLoader
 from transformers import GenerationConfig
+from tqdm import tqdm
 
 
 def preprocess_with_mapping(sequence):
@@ -84,7 +85,7 @@ def compute_statistics(model, data, tokenizer, batch=16, system_prompt=False):
     all_statistics = []
     with torch.no_grad():
         counter = 1
-        for batch in dataloader:
+        for batch in tqdm(dataloader):
 
             batch_texts = batch["question"]
             if system_prompt:
