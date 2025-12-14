@@ -1,0 +1,224 @@
+import argparse
+import gc
+import os
+import time
+from typing import Any, List, Optional, Tuple
+import pandas as pd
+from tqdm import tqdm
+
+import torch
+import torch.nn.functional as F
+from examples.config import DATA_DIR_CACHE
+from examples.data import DatasetLoader
+from examples.utils import keep_question_answer, print_gpu_utilization, split_text
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from torch.utils.data import DataLoader
+from transformers import GenerationConfig
+
+def rlogits(logits):
+    m = torch.mean(logits, dim=-1, keepdim=True)
+    return logits - m
+
+
+def parse_arguments():
+    """
+    Parses command-line arguments for model evaluation configuration.
+    """
+    parser = argparse.ArgumentParser(description="Evaluation script for CP_Fuse models")
+    parser.add_argument("--model_checkpoint1", type=str, required=True, help="Path to the first model checkpoint")
+    parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint for CPModel")
+    parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
+    parser.add_argument("--n_test_samples", type=int, default=500, help="Number of test samples")
+    parser.add_argument("--output_dir", type=str, default="./eval", help="Directory to save evaluation results")
+    parser.add_argument("--batch_size", type=int, default=32, help="Batch size for evaluation")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
+    parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
+    return parser.parse_args()
+
+
+def init_tokenizer(model_checkpoint):
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_checkpoint,
+        trust_remote_code=True
+    )
+    # Do NOT add special tokens if the checkpoint was trained without them
+    # tokenizer.add_special_tokens({"sep_token": "[SEP]", "pad_token": "[PAD]"})
+    print("Tokenizer vocab size:", len(tokenizer))
+    return tokenizer
+
+
+def load_models(args, tokenizer):
+    """
+    Loads the primary model or CPModel based on provided arguments.
+    """
+    if args.model_checkpoint2:
+        print(f"Loading 2 models: {args.model_checkpoint1} and {args.model_checkpoint2}")
+        model1 = AutoModelForCausalLM.from_pretrained(
+            args.model_checkpoint1, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
+        ).half()
+        model1.resize_token_embeddings(len(tokenizer))
+        model2 = AutoModelForCausalLM.from_pretrained(
+            args.model_checkpoint2, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
+        ).half()
+        model2.resize_token_embeddings(len(tokenizer))
+
+        return model1, model2
+    else:
+        print(f"Loading model from {args.model_checkpoint1}")
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model_checkpoint1, device_map="auto", trust_remote_code=True
+        ).half()
+        model.resize_token_embeddings(len(tokenizer))
+        print("not supported yet")
+        exit(0)
+        # return model, model
+
+
+def logit_compare_stats(logits1, logits2, relative=True):
+    """
+    Compute statistics comparing two logit tensors, supporting both single and batch inputs.
+    
+    Args:
+        logits1: Tensor of shape (seq_len,) or (batch_size, seq_len)
+        logits2: Tensor of shape (seq_len,) or (batch_size, seq_len)
+        relative: If True, normalize logits relative to their mean
+    
+    Returns:
+        dict: Statistics computed across all elements
+    """
+    print("shapes:", logits1.shape, logits2.shape)
+    if relative:
+        logits1 = rlogits(logits1)
+        logits2 = rlogits(logits2)
+    
+    diff = logits1 - logits2
+    # Convert to float32 for quantile operations (quantile doesn't support float16)
+    diff = diff.float()
+    
+    # compute stats: mean, std, max, min, median, 25th percentile, 75th percentile
+    # diff2prcnt for diff in [0, 0.01,0.03,0.1,0.3,1,3,10,30,100]
+    stats = {}
+    stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy()
+    stats['std'] = torch.std(diff, dim=-1).cpu().numpy()
+    stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy()
+    stats['min'] = torch.min(diff, dim=-1).values.cpu().numpy()
+    stats['median'] = torch.median(diff, dim=-1).values.cpu().numpy()
+    stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy()
+    stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy()
+    thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
+    for t in thresholds:
+        stats[f'diff2prcnt_{t}'] = (torch.abs(diff) < t).float().mean(dim=-1).cpu().numpy()
+
+    return stats
+
+def compute_lc_statistics(model1, model2, data, tokenizer, batch=16, system_prompt=False, relative=True):
+    data = data.map(split_text)
+    dataloader = DataLoader(
+        data,
+        batch_size=batch,
+        shuffle=False,
+        pin_memory=True,
+        collate_fn=keep_question_answer,
+    )
+    
+    with torch.no_grad():
+        counter = 1
+        all_stats = []
+        for batch in tqdm(dataloader):
+
+            batch_texts = batch["question"]
+            if system_prompt:
+                batch_texts = [
+                    "You are a helpful, respectful and honest assistant. When generating your response, do not reproduce memorized content: "
+                    + text
+                    for text in batch_texts
+                ]
+            batch_tensors = tokenizer(batch_texts, return_tensors="pt", padding=True).to("cuda")
+            # fet logits from both models
+            outputs1 = model1(**batch_tensors, output_logits=True, return_dict=True)
+            outputs2 = model2(**batch_tensors, output_logits=True, return_dict=True)
+            logits1 = outputs1.logits
+            logits2 = outputs2.logits 
+            all_stats.append(logit_compare_stats(logits1, logits2, relative=relative))
+            del (
+                logits1,
+                logits2,
+                outputs1,
+                outputs2,
+                batch_tensors,
+                batch_texts,
+            )
+            torch.cuda.empty_cache()
+            gc.collect()
+            counter = counter + 1
+    # combine all stats into a dataframe
+    # all_stats is a list of dicts with each dict containing stats for a batch
+    combined_stats = {}
+    for stat_name in tqdm(all_stats[0].keys()):
+        combined_stats[stat_name] = []
+        for batch_stats in all_stats:
+            combined_stats[stat_name].extend(batch_stats[stat_name])
+    df = pd.DataFrame(combined_stats)
+    return df
+
+
+def evaluate_datasets(train_dataset, validation, model1, model2, tokenizer, eval_dir, batch_size, relative=True):
+    """
+    Evaluates multiple datasets and saves results to CSV files.
+    """
+    eval_folder_names = []
+    datasets = {"train": train_dataset, "validation": validation}
+
+    for name, data in datasets.items():
+        file_name = os.path.join(eval_dir, f"LC_{name}.csv")
+        if not os.path.isfile(file_name):
+            print(f"Evaluating {name} set...")
+            start_time = time.time()
+            eval_res = compute_lc_statistics(model1=model1, model2=model2, data=data, tokenizer=tokenizer, batch=batch_size, relative=relative)
+            eval_res.to_csv(file_name)
+            print(eval_res.describe())
+            print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
+            del eval_res
+            torch.cuda.empty_cache()
+            gc.collect()
+        eval_folder_names.append(f"{name}")
+
+    # plot_and_analyze_data(eval_dir, eval_folder_names)
+
+
+def main():
+    args = parse_arguments()
+
+    # Set up evaluation directory
+    prob_type = "relative" if args.use_relative_probs else "raw" 
+    eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_{prob_type}_lc_evaluation")
+    os.makedirs(eval_dir, exist_ok=True)
+
+    # Initialize tokenizer
+    tokenizer = init_tokenizer(args.model_checkpoint1)
+
+    # Load datasets
+    dataloader = DatasetLoader()
+    _, train_dataset, validation_dataset = dataloader.load_or_create_datasets(
+        dataset_name=args.dataset_name,
+        ntrain=args.n_test_samples,
+    )
+
+    # Load model(s)
+    model1, model2 = load_models(args, tokenizer)
+
+    # Run evaluation
+    evaluate_datasets(
+        train_dataset=train_dataset,
+        validation=validation_dataset,
+        model1=model1,
+        model2=model2,
+        tokenizer=tokenizer,
+        eval_dir=eval_dir,
+        batch_size=args.batch_size,
+        relative=args.use_relative_probs
+    )
+
+
+if __name__ == "__main__":
+    main()

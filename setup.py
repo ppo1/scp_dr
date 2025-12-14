@@ -37,6 +37,7 @@ setup(
         "console_scripts": [
             "train=examples.train:main",
             "evaluate=examples.evaluate:main",
+            "logit_compare = logit_compare.logit_compare:main",
         ],
     },
     extras_require={
