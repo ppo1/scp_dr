@@ -98,16 +98,16 @@ def logit_compare_stats(logits1, logits2, relative=True):
     # compute stats: mean, std, max, min, median, 25th percentile, 75th percentile
     # diff2prcnt for diff in [0, 0.01,0.03,0.1,0.3,1,3,10,30,100]
     stats = {}
-    stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy()
-    stats['std'] = torch.std(diff, dim=-1).cpu().numpy()
-    stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy()
-    stats['min'] = torch.min(diff, dim=-1).values.cpu().numpy()
-    stats['median'] = torch.median(diff, dim=-1).values.cpu().numpy()
-    stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy()
-    stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy()
+    stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy().flatten()
+    stats['std'] = torch.std(diff, dim=-1).cpu().numpy().flatten()
+    stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy().flatten()
+    stats['min'] = torch.min(diff, dim=-1).values.cpu().numpy().flatten()
+    stats['median'] = torch.median(diff, dim=-1).values.cpu().numpy().flatten()
+    stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy().flatten()
+    stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy().flatten()
     thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
     for t in thresholds:
-        stats[f'diff2prcnt_{t}'] = (torch.abs(diff) < t).float().mean(dim=-1).cpu().numpy()
+        stats[f'diff2prcnt_{t}'] = (torch.abs(diff) < t).float().mean(dim=-1).cpu().numpy().flatten()
 
     return stats
 
@@ -176,6 +176,7 @@ def evaluate_datasets(train_dataset, validation, model1, model2, tokenizer, eval
             start_time = time.time()
             eval_res = compute_lc_statistics(model1=model1, model2=model2, data=data, tokenizer=tokenizer, batch=batch_size, relative=relative)
             eval_res.to_csv(file_name)
+            pd.set_option('display.max_columns', None)
             print(eval_res.describe())
             print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
             del eval_res
