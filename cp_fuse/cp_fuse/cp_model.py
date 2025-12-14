@@ -48,6 +48,7 @@ class CPModel:
         verbose: bool = False,
         fixed_coef: Optional[float] = None,
         use_relative_probs: bool = False,
+        use_minimum: bool = False,
         step_solve: int = 1,
         device: Optional[torch.device] = None,
     ) -> None:
@@ -565,8 +566,8 @@ class CPModel:
             if self.use_relative_probs:
                 logits1 = rlogits(logits1)
                 logits2 = rlogits(logits2)
-            if use_minimum:
-                combined_logits = torch.minimum(b1 * logits1, b2 * logits2)
+            if self.use_minimum:
+                combined_logits = torch.min(logits1, logits2)
             else:
                 combined_logits = b0 + b1 * logits1 + b2 * logits2  # [batch_size, grid_size^2, vocab_size]
         else:
@@ -578,13 +579,13 @@ class CPModel:
             if self.use_relative_probs:
                 logits1 = rlogits(logits1)
                 logits2 = rlogits(logits2)
-            if use_minimum:
-                combined_logits = torch.minimum(b1.unsqueeze(-1) * logits1, b2.unsqueeze(-1) * logits2)
+            if self.use_minimum:
+                combined_logits = torch.min(logits1, logits2)
             else:
                 combined_logits = (
                     b0.unsqueeze(-1) + b1.unsqueeze(-1) * logits1 + b2.unsqueeze(-1) * logits2
                 )  # [batch_size, vocab_size]
-        # combined_logits = combined_logits - torch.logsumexp(combined_logits, dim=-1, keepdim=True)
+        combined_logits = combined_logits - torch.logsumexp(combined_logits, dim=-1, keepdim=True)
         return combined_logits
 
     def _optimize_grid(
