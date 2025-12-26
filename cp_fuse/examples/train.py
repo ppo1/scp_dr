@@ -165,7 +165,7 @@ def create_training_args(args, output_dir, max_steps):
     Configures and returns training arguments.
     """
     # Calculate steps per epoch, ensuring no division by zero
-    steps_per_epoch = max(1, max_steps // args.epochs)
+    steps_per_epoch = max(1, max_steps // args.epochs) if args.epochs > 0 else 1
     eval_steps = max(1, int(steps_per_epoch * args.eval_freq))
     save_steps = max(1, int(steps_per_epoch * args.save_freq))
     logging_steps = max(1, steps_per_epoch // 10)
@@ -204,6 +204,12 @@ def main():
     train_dataset, validation_dataset, max_steps = prepare_datasets(datasets, tokenizer, args)
     model = init_model(args, tokenizer)
     output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}"
+    # if args.epochs == 0:
+    #     print("Epochs set to 0, skipping training.")
+    #     model.save_model(output_dir)
+    #     tokenizer.save_pretrained(output_dir)
+    #     print(f"Final model saved to {output_dir}")
+    #     return
     training_args = create_training_args(args, output_dir, max_steps)
     trainer = Trainer(
         model=model,

@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from examples.config import DATA_DIR_CACHE
 from examples.data import DatasetLoader
 from examples.utils import keep_question_answer, print_gpu_utilization, split_text
+from examples.metrics import plot_histogram
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from torch.utils.data import DataLoader
 from transformers import GenerationConfig
@@ -105,6 +106,18 @@ def logit_compare_stats(logits1, logits2, relative=True):
     stats['median'] = torch.median(diff, dim=-1).values.cpu().numpy().flatten()
     stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy().flatten()
     stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy().flatten()
+    stats['90th_percentile'] = torch.quantile(diff, 0.90, dim=-1).cpu().numpy().flatten()
+    stats['95th_percentile'] = torch.quantile(diff, 0.95, dim=-1).cpu().numpy().flatten()
+    stats['99th_percentile'] = torch.quantile(diff, 0.99, dim=-1).cpu().numpy().flatten()
+    stats['99.9th_percentile'] = torch.quantile(diff, 0.999, dim=-1).cpu().numpy().flatten()
+    stats['99.99th_percentile'] = torch.quantile(diff, 0.9999, dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_01'] = (diff > 0.1).float().mean(dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_03'] = (diff > 0.3).float().mean(dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_05'] = (diff > 0.5).float().mean(dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_1'] = (diff > 1).float().mean(dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_2'] = (diff > 2).float().mean(dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_3'] = (diff > 3).float().mean(dim=-1).cpu().numpy().flatten()
+
     thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
     for t in thresholds:
         stats[f'diff2prcnt_{t}'] = (torch.abs(diff) < t).float().mean(dim=-1).cpu().numpy().flatten()
@@ -177,7 +190,27 @@ def evaluate_datasets(train_dataset, validation, model1, model2, tokenizer, eval
             eval_res = compute_lc_statistics(model1=model1, model2=model2, data=data, tokenizer=tokenizer, batch=batch_size, relative=relative)
             eval_res.to_csv(file_name)
             pd.set_option('display.max_columns', None)
-            print(eval_res.describe())
+            print(eval_res.describe(percentiles=[0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 0.9999]))
+            plot_histogram(
+                eval_res,
+                'amount_greater_than_01',
+                eval_dir,
+                name,
+                "blue",
+                "amount_greater_than_01",
+                "amount_greater_than_01",
+                "Frequency",
+            )
+            plot_histogram(
+                eval_res,
+                'amount_greater_than_1',
+                eval_dir,
+                name,
+                "blue",
+                "amount_greater_than_1",
+                "amount_greater_than_1",
+                "Frequency",
+            )
             print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
             del eval_res
             torch.cuda.empty_cache()
