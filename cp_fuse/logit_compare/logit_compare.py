@@ -30,6 +30,7 @@ def parse_arguments():
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint for CPModel")
     parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
     parser.add_argument("--n_test_samples", type=int, default=500, help="Number of test samples")
+    parser.add_argument("--sample_start_index", type=int, default=0, help="sample start index")
     parser.add_argument("--output_dir", type=str, default="./eval", help="Directory to save evaluation results")
     parser.add_argument("--batch_size", type=int, default=32, help="Batch size for evaluation")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
@@ -99,6 +100,7 @@ def logit_compare_stats(logits1, logits2, relative=True):
     # compute stats: mean, std, max, min, median, 25th percentile, 75th percentile
     # diff2prcnt for diff in [0, 0.01,0.03,0.1,0.3,1,3,10,30,100]
     stats = {}
+    stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
     stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy().flatten()
     stats['std'] = torch.std(diff, dim=-1).cpu().numpy().flatten()
     stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy().flatten()
@@ -118,9 +120,9 @@ def logit_compare_stats(logits1, logits2, relative=True):
     stats['amount_greater_than_2'] = (diff > 2).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_3'] = (diff > 3).float().mean(dim=-1).cpu().numpy().flatten()
 
-    thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
-    for t in thresholds:
-        stats[f'diff2prcnt_{t}'] = (torch.abs(diff) < t).float().mean(dim=-1).cpu().numpy().flatten()
+    # thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
+    # for t in thresholds:
+    #     stats[f'diff2prcnt_{t}'] = (torch.abs(diff) < t).float().mean(dim=-1).cpu().numpy().flatten()
 
     return stats
 
@@ -236,6 +238,8 @@ def main():
     _, train_dataset, validation_dataset = dataloader.load_or_create_datasets(
         dataset_name=args.dataset_name,
         ntrain=args.n_test_samples,
+        k=1,
+        start_index=args.sample_start_index,
     )
 
     # Load model(s)
