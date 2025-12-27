@@ -203,16 +203,10 @@ def main():
     tokenizer = init_tokenizer(args.model_checkpoint)
     train_dataset, validation_dataset, max_steps = prepare_datasets(datasets, tokenizer, args)
     model = init_model(args, tokenizer)
-    output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}"
-    # if args.epochs == 0:
-    #     print("Epochs set to 0, skipping training.")
-    #     model.save_model(output_dir)
-    #     tokenizer.save_pretrained(output_dir)
-    #     print(f"Final model saved to {output_dir}")
-    #     return
+    output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}"
     training_args = create_training_args(args, output_dir, max_steps)
     trainer = Trainer(
-        model=model,
+        model=model if args.quantize else model.half(),
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=validation_dataset,
