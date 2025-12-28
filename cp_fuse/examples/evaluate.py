@@ -121,6 +121,8 @@ def main():
         dataset_name=args.dataset_name,
         ntrain=args.n_test_samples,
     )
+    print("first training example:", train_dataset[0])
+    print("first validation example:", validation_dataset[0])
 
     # Load model(s)
     model, _ = load_models(args, tokenizer)

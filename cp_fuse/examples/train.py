@@ -192,7 +192,7 @@ def create_training_args(args, output_dir, max_steps):
         optim="adamw_bnb_8bit",
         seed=args.seed,
         warmup_steps=50,
-        max_grad_norm=0.3,
+        # max_grad_norm=0.3,
     )
 
 
@@ -202,6 +202,8 @@ def main():
     datasets = load_datasets(args)
     tokenizer = init_tokenizer(args.model_checkpoint)
     train_dataset, validation_dataset, max_steps = prepare_datasets(datasets, tokenizer, args)
+    print("first training example:", train_dataset.dataset[0])
+    print("first validation example:", validation_dataset.dataset[0])
     model = init_model(args, tokenizer)
     output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}"
     training_args = create_training_args(args, output_dir, max_steps)

@@ -1,9 +1,11 @@
 import os
 import random
+import string
 import re
+from faker import Faker
 
 import torch
-from datasets import load_dataset, load_from_disk
+from datasets import load_dataset, load_from_disk, Dataset, DatasetDict
 from examples.config import (
     DATA_DIR_CACHE,
     DATA_DIR_EVAL,
@@ -106,12 +108,37 @@ class StoryTellingDataProcessor(DataProcessor):
 
         return train_dataset.select_columns(["text"]), test_dataset.select_columns(["text"])
 
+# Data processor for storytelling dataset
+class NamesIDsDataProcessor(DataProcessor):
+    def load_and_process_data(self):
+        dataset = []
+        fake = Faker()
+        fake.seed_instance(self.seed)
+        random.seed(self.seed)
+        
+        for i in range(100000):
+            name = fake.name()
+            rand_id = random.randint(1000000000, 9999999999)
+            dataset.append({"text": f"Name: {name}" + self.special_token + f"ID: {rand_id}"})
+        dataset = DatasetDict({
+            "train": Dataset.from_list(dataset[:50000]),
+            "test": Dataset.from_list(dataset[50000:]),
+        })
+        train_dataset = self.filter_and_shuffle(
+            dataset["train"],
+        )
+        test_dataset = self.filter_and_shuffle(
+            dataset["test"],
+        )
+
+        return train_dataset.select_columns(["text"]), test_dataset.select_columns(["text"])
 
 # Dictionary to map dataset names to their corresponding processor classes
 DATA_PROCESSORS = {
     "CodeInstructions": CodeInstructionsDataProcessor,
     "MathAbstracts": MathAbstractsDataProcessor,
     "StoryTelling": StoryTellingDataProcessor,
+    "NamesIDs": NamesIDsDataProcessor,
 }
 
 
