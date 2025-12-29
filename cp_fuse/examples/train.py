@@ -142,19 +142,19 @@ def init_model(args, tokenizer):
     )
 
     model.resize_token_embeddings(len(tokenizer)) # mean_resizing=True
-    model.get_input_embeddings().weight.requires_grad = False
+    # model.get_input_embeddings().weight.requires_grad = False
 
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
 
-    # if args.add_special_tokens:
-    #     # Initialize special tokens' embeddings to match the EOS token embedding
-    #     embedding_layer = model.get_input_embeddings()
-    #     reference_token_id = tokenizer.convert_tokens_to_ids(tokenizer.eos_token)
-    #     for token in ["[PAD]", "[SEP]"]:
-    #         token_id = tokenizer.convert_tokens_to_ids(token)
-    #         embedding_layer.weight.data[token_id] = embedding_layer.weight.data[reference_token_id].clone()
+    if args.add_special_tokens:
+        # Initialize special tokens' embeddings to match the EOS token embedding
+        embedding_layer = model.get_input_embeddings()
+        reference_token_id = tokenizer.convert_tokens_to_ids(tokenizer.eos_token)
+        for token in ["[PAD]", "[SEP]"]:
+            token_id = tokenizer.convert_tokens_to_ids(token)
+            embedding_layer.weight.data[token_id] = embedding_layer.weight.data[reference_token_id].clone()
 
     if args.quantize:
         peft_config = LoraConfig(
