@@ -33,6 +33,7 @@ def parse_arguments():
 def init_tokenizer(model_checkpoint):
     tokenizer = AutoTokenizer.from_pretrained(
         model_checkpoint,
+        padding_side="left",
         trust_remote_code=True
     )
     # Do NOT add special tokens if the checkpoint was trained without them
@@ -100,6 +101,7 @@ def evaluate_datasets(train_dataset, validation, model, tokenizer, eval_dir, bat
         eval_folder_names.append(f"{name}")
 
     plot_and_analyze_data(eval_dir, eval_folder_names)
+    print("Evaluation completed. Results saved in:", eval_dir)
 
 
 def main():

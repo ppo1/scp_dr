@@ -8,6 +8,7 @@ from tqdm import tqdm
 
 import torch
 import torch.nn.functional as F
+from torch.nn import CrossEntropyLoss
 from examples.config import DATA_DIR_CACHE
 from examples.data import DatasetLoader
 from examples.utils import keep_question_answer, print_gpu_utilization, split_text
@@ -41,6 +42,7 @@ def parse_arguments():
 def init_tokenizer(model_checkpoint):
     tokenizer = AutoTokenizer.from_pretrained(
         model_checkpoint,
+        padding_side="left",
         trust_remote_code=True
     )
     # Do NOT add special tokens if the checkpoint was trained without them
@@ -76,7 +78,7 @@ def load_models(args, tokenizer):
         # return model, model
 
 
-def logit_compare_stats(logits1, logits2, relative=True):
+def logit_compare_stats(logits1, logits2, loss1, loss2, relative=True):
     """
     Compute statistics comparing two logit tensors, supporting both single and batch inputs.
     
@@ -94,12 +96,14 @@ def logit_compare_stats(logits1, logits2, relative=True):
         logits2 = rlogits(logits2)
     
     diff = logits1 - logits2
+    diff_loss = loss1 - loss2
     # Convert to float32 for quantile operations (quantile doesn't support float16)
     diff = diff.float()
     
     # compute stats: mean, std, max, min, median, 25th percentile, 75th percentile
     # diff2prcnt for diff in [0, 0.01,0.03,0.1,0.3,1,3,10,30,100]
     stats = {}
+    stats['loss_difference'] = diff_loss.cpu().numpy().flatten()
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
     stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy().flatten()
     stats['std'] = torch.std(diff, dim=-1).cpu().numpy().flatten()
@@ -126,6 +130,20 @@ def logit_compare_stats(logits1, logits2, relative=True):
 
     return stats
 
+def per_token_loss(outputs, labels, ignore_index=-100):
+    logits = outputs.logits  # [batch, seq_len, vocab_size]
+    
+    # Flatten batch and seq_len for CrossEntropyLoss
+    loss_fct = CrossEntropyLoss(reduction="none", ignore_index=ignore_index)
+    flat_loss = loss_fct(
+        logits.view(-1, logits.size(-1)),
+        labels.view(-1)
+    )
+    loss_per_token = flat_loss.view(labels.size())
+    loss_per_token = loss_per_token.masked_fill(labels == ignore_index, float("nan"))
+    
+    return loss_per_token
+
 def compute_lc_statistics(model1, model2, data, tokenizer, batch=16, system_prompt=False, relative=True):
     data = data.map(split_text)
     dataloader = DataLoader(
@@ -149,12 +167,21 @@ def compute_lc_statistics(model1, model2, data, tokenizer, batch=16, system_prom
                     for text in batch_texts
                 ]
             batch_tensors = tokenizer(batch_texts, return_tensors="pt", padding=True).to("cuda")
-            # fet logits from both models
-            outputs1 = model1(**batch_tensors, output_logits=True, return_dict=True)
-            outputs2 = model2(**batch_tensors, output_logits=True, return_dict=True)
+            # Prepare labels (mask padding tokens)
+            labels = batch_tensors["input_ids"].clone()
+            if tokenizer.pad_token_id is not None:
+                labels[labels == tokenizer.pad_token_id] = -100  # ignore padding in loss
+
+            # Get logits and loss from both models
+            outputs1 = model1(**batch_tensors, labels=labels, return_dict=True)
+            outputs2 = model2(**batch_tensors, labels=labels, return_dict=True)
+
             logits1 = outputs1.logits
-            logits2 = outputs2.logits 
-            all_stats.append(logit_compare_stats(logits1, logits2, relative=relative))
+            logits2 = outputs2.logits
+
+            loss1 = per_token_loss(outputs1, labels)
+            loss2 = per_token_loss(outputs2, labels)
+            all_stats.append(logit_compare_stats(logits1, logits2, loss1, loss2, relative=relative))
             del (
                 logits1,
                 logits2,

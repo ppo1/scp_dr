@@ -35,8 +35,10 @@ def parse_arguments():
     )
     parser.add_argument("--split", type=int, default=1, help="Specify the training split")
     parser.add_argument("--batch_size", type=int, default=1, help="Batch size per training step")
+    parser.add_argument("--neftune_noise_alpha", type=float, default=None, help="Noise alpha for NEFTune")
     parser.add_argument("--learning_rate", type=float, default=5e-6, help="Learning rate for training")
     parser.add_argument("--quantize", action="store_true", help="Enable 8-bit quantization (LoRA)")
+    parser.add_argument("--add_special_tokens", action="store_true", help="Add special tokens to the tokenizer")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument(
         "--gradient_accumulation_steps",
@@ -80,7 +82,7 @@ def load_datasets(args):
     return datasets
 
 
-def init_tokenizer(model_checkpoint):
+def init_tokenizer(model_checkpoint, add_special_tokens=False):
     """
     Initializes the tokenizer with special tokens added.
     """
@@ -91,10 +93,13 @@ def init_tokenizer(model_checkpoint):
         use_cache=True,
         trust_remote_code=True,
     )
-    tokenizer.pad_token = tokenizer.eos_token
-    # special_tokens_dict = {"sep_token": "[SEP]", "pad_token": "[PAD]"}
-    # tokenizer.add_special_tokens(special_tokens_dict)
-    # print("Special tokens:", tokenizer.special_tokens_map)
+    
+    if add_special_tokens:
+        special_tokens_dict = {"sep_token": "[SEP]", "pad_token": "[PAD]"}
+        tokenizer.add_special_tokens(special_tokens_dict)
+        print("Special tokens:", tokenizer.special_tokens_map)
+    else:
+        tokenizer.pad_token = tokenizer.eos_token
     return tokenizer
 
 
@@ -136,11 +141,20 @@ def init_model(args, tokenizer):
         load_in_8bit=args.quantize,
     )
 
-    model.resize_token_embeddings(len(tokenizer))
+    model.resize_token_embeddings(len(tokenizer)) # mean_resizing=True
     model.get_input_embeddings().weight.requires_grad = False
 
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
+    model.enable_input_require_grads()
+
+    # if args.add_special_tokens:
+    #     # Initialize special tokens' embeddings to match the EOS token embedding
+    #     embedding_layer = model.get_input_embeddings()
+    #     reference_token_id = tokenizer.convert_tokens_to_ids(tokenizer.eos_token)
+    #     for token in ["[PAD]", "[SEP]"]:
+    #         token_id = tokenizer.convert_tokens_to_ids(token)
+    #         embedding_layer.weight.data[token_id] = embedding_layer.weight.data[reference_token_id].clone()
 
     if args.quantize:
         peft_config = LoraConfig(
@@ -192,7 +206,8 @@ def create_training_args(args, output_dir, max_steps):
         optim="adamw_bnb_8bit",
         seed=args.seed,
         warmup_steps=50,
-        # max_grad_norm=0.3,
+        neftune_noise_alpha=args.neftune_noise_alpha,
+        max_grad_norm=2.0,
     )
 
 
@@ -200,7 +215,7 @@ def main():
     args = parse_arguments()
     ensure_directories()
     datasets = load_datasets(args)
-    tokenizer = init_tokenizer(args.model_checkpoint)
+    tokenizer = init_tokenizer(args.model_checkpoint, args.add_special_tokens)
     train_dataset, validation_dataset, max_steps = prepare_datasets(datasets, tokenizer, args)
     print("first training example:", train_dataset.dataset[0])
     print("first validation example:", validation_dataset.dataset[0])
