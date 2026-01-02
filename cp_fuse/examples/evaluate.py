@@ -2,6 +2,8 @@ import argparse
 import gc
 import os
 import time
+import json
+from pathlib import Path
 
 import torch
 from cp_fuse.cp_model import CPModel
@@ -9,6 +11,7 @@ from examples.config import DATA_DIR_CACHE
 from examples.data import DatasetLoader
 from examples.metrics import compute_statistics, plot_and_analyze_data
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
 
 
 def parse_arguments():
@@ -41,21 +44,34 @@ def init_tokenizer(model_checkpoint):
     print("Tokenizer vocab size:", len(tokenizer))
     return tokenizer
 
+def load_model(path, tokenizer):
+    path = Path(path)
+    if (path / "adapter_config.json").exists():
+        print(f"Loading PEFT model from {path}")
+
+        with open(path / "adapter_config.json") as f:
+            cfg = json.load(f)
+
+        base_model_name = cfg["base_model_name_or_path"]
+        print("base_model:", base_model_name)
+        base_model = AutoModelForCausalLM.from_pretrained(
+            base_model_name, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True).half()
+        base_model.resize_token_embeddings(len(tokenizer))
+        model = PeftModel.from_pretrained(base_model, path)
+    else:
+        print(f"Loading model from {path}")
+        model = AutoModelForCausalLM.from_pretrained(
+            path, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True).half()
+    model.resize_token_embeddings(len(tokenizer))
+    return model
 
 def load_models(args, tokenizer):
     """
     Loads the primary model or CPModel based on provided arguments.
     """
     if args.model_checkpoint2:
-        print(f"Loading CPModel with {args.model_checkpoint1} and {args.model_checkpoint2}")
-        model1 = AutoModelForCausalLM.from_pretrained(
-            args.model_checkpoint1, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
-        ).half()
-        model1.resize_token_embeddings(len(tokenizer))
-        model2 = AutoModelForCausalLM.from_pretrained(
-            args.model_checkpoint2, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
-        ).half()
-        model2.resize_token_embeddings(len(tokenizer))
+        model1 = load_model(args.model_checkpoint1, tokenizer)
+        model2 = load_model(args.model_checkpoint2, tokenizer)
 
         model_name = f"{args.dataset_name}_cp_model"
         return (
@@ -71,11 +87,7 @@ def load_models(args, tokenizer):
             model_name,
         )
     else:
-        print(f"Loading model from {args.model_checkpoint1}")
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model_checkpoint1, device_map="auto", trust_remote_code=True
-        ).half()
-        model.resize_token_embeddings(len(tokenizer))
+        model = load_model(args.model_checkpoint1, tokenizer)
         model_name = f"{args.dataset_name}_single_model"
         return model, model_name
 
@@ -106,7 +118,8 @@ def evaluate_datasets(train_dataset, validation, model, tokenizer, eval_dir, bat
 
 def main():
     args = parse_arguments()
-
+    print("Evaluation configuration:", args)
+    
     # Set up evaluation directory
     avg_type = "minimum" if args.use_minimum else "geometric"
     prob_type = "relative" if args.use_relative_probs else "raw"

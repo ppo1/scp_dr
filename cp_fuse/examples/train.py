@@ -1,5 +1,6 @@
 import argparse
 
+import torch
 from examples.config import DATA_DIR_CACHE
 from examples.data import ConstantLengthDataset, DatasetLoader, ensure_directories
 from examples.utils import chars_token_ratio, get_total_tokens
@@ -157,6 +158,9 @@ def init_model(args, tokenizer):
             embedding_layer.weight.data[token_id] = embedding_layer.weight.data[reference_token_id].clone()
 
     if args.quantize:
+        embedding_layer = model.get_input_embeddings()
+        param = embedding_layer.weight
+        param.data = param.data.to(torch.float32)
         peft_config = LoraConfig(
             r=16,
             lora_alpha=32,
@@ -164,6 +168,7 @@ def init_model(args, tokenizer):
             target_modules=["q_proj", "v_proj"],
             bias="none",
             task_type="CAUSAL_LM",
+            modules_to_save=["embed_tokens"],
         )
 
         model.enable_input_require_grads()
@@ -196,7 +201,7 @@ def create_training_args(args, output_dir, max_steps):
         gradient_checkpointing=True,
         eval_strategy="steps",
         eval_steps=eval_steps,
-        save_strategy="steps",
+        save_strategy="no",
         save_steps=save_steps,
         logging_strategy="steps",
         logging_steps=logging_steps,
@@ -210,9 +215,16 @@ def create_training_args(args, output_dir, max_steps):
         max_grad_norm=2.0,
     )
 
+def print_gpu():
+    props = torch.cuda.get_device_properties(0)
+
+    print("GPU:", props.name)
+    print("Total (GB):", props.total_memory / 1e9)
 
 def main():
     args = parse_arguments()
+    print("Training configuration:", args)
+    print_gpu()
     ensure_directories()
     datasets = load_datasets(args)
     tokenizer = init_tokenizer(args.model_checkpoint, args.add_special_tokens)
@@ -223,7 +235,7 @@ def main():
     output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}"
     training_args = create_training_args(args, output_dir, max_steps)
     trainer = Trainer(
-        model=model if args.quantize else model.half(),
+        model=model if args.quantize else model.to(torch.bfloat16),
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=validation_dataset,
