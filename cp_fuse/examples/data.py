@@ -171,8 +171,8 @@ class DatasetLoader:
             test_full.save_to_disk(test_full_path)
 
         # Optionally subsample and split training data
-        train_full = train_full.select(range(start_index, min(ntrain, len(train_full)))) if ntrain else train_full
-        test_full = test_full.select(range(min(ntrain-start_index, len(test_full)))) if ntrain else test_full
+        train_full = train_full.select(range(start_index, min(start_index + ntrain, len(train_full)))) if ntrain else train_full
+        test_full = test_full.select(range(min(ntrain, len(test_full)))) if ntrain else test_full
 
         # Split into multiple datasets based on `k`
         train_datasets = [train_full.shard(num_shards=k, index=i) for i in range(k)]

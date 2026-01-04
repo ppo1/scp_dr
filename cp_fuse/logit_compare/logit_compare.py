@@ -17,6 +17,16 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from torch.utils.data import DataLoader
 from transformers import GenerationConfig
 
+def log_reg_bound(logits1, logits2):
+    probs1 = torch.softmax(logits1, dim=-1)
+    probs2 = torch.softmax(logits2, dim=-1)
+    diff = torch.abs(probs1 - probs2)
+    mask = torch.isfinite(diff)
+    tv = torch.sum(torch.where(mask, diff, torch.zeros_like(diff)),dim=-1) / 2.0
+    res = torch.log(1 / (torch.max(1 - tv, torch.tensor(1e-4).to(tv.device))))
+    # print("lrb shapes:", diff.shape, mask.shape, diff[mask].shape, tv.shape, res.shape)
+    return res
+
 def rlogits(logits):
     m = torch.mean(logits, dim=-1, keepdim=True)
     return logits - m
@@ -43,7 +53,8 @@ def parse_arguments():
     """
     parser = argparse.ArgumentParser(description="Evaluation script for CP_Fuse models")
     parser.add_argument("--model_checkpoint1", type=str, required=True, help="Path to the first model checkpoint")
-    parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint for CPModel")
+    parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
+    parser.add_argument("--balance_checkpoint", type=str, help="Path to the balance model checkpoint for balancing")
     parser.add_argument("--base_model_checkpoint", type=str, help="Path to the base model checkpoint for base smoothing")
     parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
     parser.add_argument("--n_test_samples", type=int, default=500, help="Number of test samples")
@@ -83,14 +94,23 @@ def load_models(args, tokenizer):
         ).half()
         model2.resize_token_embeddings(len(tokenizer))
 
+        base_model = None
+        balance_model = None
         if args.base_model_checkpoint:
             print(f"Loading base model from {args.base_model_checkpoint}")
             base_model = AutoModelForCausalLM.from_pretrained(
                 args.base_model_checkpoint, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
             ).half()
             base_model.resize_token_embeddings(len(tokenizer))
-            return model1, model2, base_model
-        return model1, model2, None
+        
+        if args.balance_checkpoint:
+            print(f"Loading balance model from {args.balance_checkpoint}")
+            balance_model = AutoModelForCausalLM.from_pretrained(
+                args.balance_checkpoint, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
+            ).half()
+            balance_model.resize_token_embeddings(len(tokenizer))
+            
+        return model1, model2, base_model, balance_model
     else:
         print(f"Loading model from {args.model_checkpoint1}")
         model = AutoModelForCausalLM.from_pretrained(
@@ -102,7 +122,7 @@ def load_models(args, tokenizer):
         # return model, model
 
 
-def logit_compare_stats(logits1, logits2, base_logits, labels, relative=True, k=10):
+def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, relative=True, k=10):
     """
     Compute statistics comparing two logit tensors, supporting both single and batch inputs.
     
@@ -114,37 +134,50 @@ def logit_compare_stats(logits1, logits2, base_logits, labels, relative=True, k=
     Returns:
         dict: Statistics computed across all elements
     """
-    print("shapes:", logits1.shape, logits2.shape)
 
     logits1 = normalize_logits(logits1, relative)
     logits2 = normalize_logits(logits2, relative)
-    
-    loss1 = per_token_loss(logits1, labels)
-    loss2 = per_token_loss(logits2, labels)
+    if balance_logits is not None:
+        balance_logits = normalize_logits(balance_logits, relative)
+        logits1 = torch.min(logits1, balance_logits)
+        logits2 = torch.min(logits2, balance_logits)
+        logits1 = normalize_logits(logits1, relative)
+        logits2 = normalize_logits(logits2, relative)
+
+    loss1 = per_token_log_prob(logits1, labels)
+    loss2 = per_token_log_prob(logits2, labels)
     if base_logits is not None:
         base_logits = normalize_logits(base_logits, relative)
         logits1 = combine_with_base(logits1, base_logits, k=k)
         logits2 = combine_with_base(logits2, base_logits, k=k)
-        loss_base = per_token_loss(base_logits, labels)
+        logits1 = normalize_logits(logits1, relative)
+        logits2 = normalize_logits(logits2, relative)
+        loss_base = per_token_log_prob(base_logits, labels)
     
-    loss1_new = per_token_loss(logits1, labels)
-    loss2_new = per_token_loss(logits2, labels)
+        loss1_new = per_token_log_prob(logits1, labels)
+        loss2_new = per_token_log_prob(logits2, labels)
+
+        diff_loss_new = loss1_new - loss2_new
 
     diff = logits1 - logits2
     diff_loss = loss1 - loss2
-    diff_loss_new = loss1_new - loss2_new
+    
     # Convert to float32 for quantile operations (quantile doesn't support float16)
     diff = diff.float()
     
+    # print all shapes
+    # print("shapes:", logits1.shape, logits2.shape, loss1.shape, loss2.shape, diff.shape, diff_loss.shape)
     # compute stats: mean, std, max, min, median, 25th percentile, 75th percentile
     # diff2prcnt for diff in [0, 0.01,0.03,0.1,0.3,1,3,10,30,100]
     stats = {}
+    stats['loss'] = loss1.cpu().numpy().flatten()
     stats['loss_difference'] = diff_loss.cpu().numpy().flatten()
-    stats['loss_difference_new'] = diff_loss_new.cpu().numpy().flatten()
     if base_logits is not None:
+        stats['loss_difference_new'] = diff_loss_new.cpu().numpy().flatten()
         stats['loss_difference_base'] = (loss1 - loss_base).cpu().numpy().flatten()
         stats['loss_difference_base_new'] = (loss1_new - loss_base).cpu().numpy().flatten()
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
+    stats['LogRegBound'] = log_reg_bound(logits1, logits2).cpu().numpy().flatten()
     stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy().flatten()
     stats['std'] = torch.std(diff, dim=-1).cpu().numpy().flatten()
     stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy().flatten()
@@ -171,7 +204,7 @@ def logit_compare_stats(logits1, logits2, base_logits, labels, relative=True, k=
 
     return stats
 
-def per_token_loss(logits, labels, ignore_index=-100):
+def per_token_log_prob(logits, labels, ignore_index=-100):
     # Flatten batch and seq_len for CrossEntropyLoss
     loss_fct = CrossEntropyLoss(reduction="none", ignore_index=ignore_index)
     flat_loss = loss_fct(
@@ -181,9 +214,9 @@ def per_token_loss(logits, labels, ignore_index=-100):
     loss_per_token = flat_loss.view(labels.size())
     loss_per_token = loss_per_token.masked_fill(labels == ignore_index, float("nan"))
     
-    return loss_per_token
+    return -loss_per_token
 
-def compute_lc_statistics(model1, model2, base_model, data, tokenizer, batch=16, system_prompt=False, relative=True, k=10):
+def compute_lc_statistics(model1, model2, base_model, balance_model, data, tokenizer, batch=16, system_prompt=False, relative=True, k=10):
     data = data.map(split_text)
     dataloader = DataLoader(
         data,
@@ -207,24 +240,30 @@ def compute_lc_statistics(model1, model2, base_model, data, tokenizer, batch=16,
                 ]
             batch_tensors = tokenizer(batch_texts, return_tensors="pt", padding=True).to("cuda")
             # Prepare labels (mask padding tokens)
-            labels = batch_tensors["input_ids"].clone()
+            labels = torch.roll(batch_tensors["input_ids"].clone(), shifts=-1, dims=1)
+            labels[:, -1] = tokenizer.eos_token_id
             if tokenizer.pad_token_id is not None:
                 labels[labels == tokenizer.pad_token_id] = -100  # ignore padding in loss
 
             # Get logits and loss from both models
-            outputs1 = model1(**batch_tensors, labels=labels, return_dict=True)
-            outputs2 = model2(**batch_tensors, labels=labels, return_dict=True)
+            outputs1 = model1(**batch_tensors, return_dict=True)
+            outputs2 = model2(**batch_tensors, return_dict=True)
 
             logits1 = outputs1.logits
             logits2 = outputs2.logits
+            # print(logits1.shape, labels.shape)
 
+            base_logits = None
             if base_model is not None:
                 base_outputs = base_model(**batch_tensors, labels=labels, return_dict=True)
                 base_logits = base_outputs.logits
-            else:
-                base_logits = None
+            
+            balance_logits = None
+            if balance_model is not None:
+                balance_outputs = balance_model(**batch_tensors, labels=labels, return_dict=True)
+                balance_logits = balance_outputs.logits
 
-            all_stats.append(logit_compare_stats(logits1, logits2, base_logits, labels, relative=relative, k=k))
+            all_stats.append(logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, relative=relative, k=k))
             del (
                 logits1,
                 logits2,
@@ -243,11 +282,13 @@ def compute_lc_statistics(model1, model2, base_model, data, tokenizer, batch=16,
         combined_stats[stat_name] = []
         for batch_stats in all_stats:
             combined_stats[stat_name].extend(batch_stats[stat_name])
+    for k,v in combined_stats.items():
+        print(f"{k}: {len(v)}")
     df = pd.DataFrame(combined_stats)
     return df
 
 
-def evaluate_datasets(train_dataset, validation, model1, model2, base_model, tokenizer, eval_dir, batch_size, relative=True, k=10):
+def evaluate_datasets(train_dataset, validation, model1, model2, base_model, balance_model, tokenizer, eval_dir, batch_size, relative=True, k=10):
     """
     Evaluates multiple datasets and saves results to CSV files.
     """
@@ -256,37 +297,37 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, tok
 
     for name, data in datasets.items():
         file_name = os.path.join(eval_dir, f"LC_{name}.csv")
-        if not os.path.isfile(file_name):
-            print(f"Evaluating {name} set...")
-            start_time = time.time()
-            eval_res = compute_lc_statistics(model1=model1, model2=model2, base_model=base_model, data=data, tokenizer=tokenizer, batch=batch_size, relative=relative, k=k)
-            eval_res.to_csv(file_name)
-            pd.set_option('display.max_columns', None)
-            print(eval_res.describe(percentiles=[0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 0.9999]))
-            plot_histogram(
-                eval_res,
-                'amount_greater_than_01',
-                eval_dir,
-                name,
-                "blue",
-                "amount_greater_than_01",
-                "amount_greater_than_01",
-                "Frequency",
-            )
-            plot_histogram(
-                eval_res,
-                'amount_greater_than_1',
-                eval_dir,
-                name,
-                "blue",
-                "amount_greater_than_1",
-                "amount_greater_than_1",
-                "Frequency",
-            )
-            print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
-            del eval_res
-            torch.cuda.empty_cache()
-            gc.collect()
+        
+        print(f"Evaluating {name} set...")
+        start_time = time.time()
+        eval_res = compute_lc_statistics(model1=model1, model2=model2, base_model=base_model, balance_model=balance_model, data=data, tokenizer=tokenizer, batch=batch_size, relative=relative, k=k)
+        eval_res.to_csv(file_name)
+        pd.set_option('display.max_columns', None)
+        print(eval_res.describe(percentiles=[0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 0.9999]))
+        plot_histogram(
+            eval_res,
+            'amount_greater_than_01',
+            eval_dir,
+            name,
+            "blue",
+            "amount_greater_than_01",
+            "amount_greater_than_01",
+            "Frequency",
+        )
+        plot_histogram(
+            eval_res,
+            'amount_greater_than_1',
+            eval_dir,
+            name,
+            "blue",
+            "amount_greater_than_1",
+            "amount_greater_than_1",
+            "Frequency",
+        )
+        print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
+        del eval_res
+        torch.cuda.empty_cache()
+        gc.collect()
         eval_folder_names.append(f"{name}")
 
     # plot_and_analyze_data(eval_dir, eval_folder_names)
@@ -313,7 +354,7 @@ def main():
     )
 
     # Load model(s)
-    model1, model2, base_model = load_models(args, tokenizer)
+    model1, model2, base_model, balance_model = load_models(args, tokenizer)
 
     # Run evaluation
     evaluate_datasets(
@@ -322,6 +363,7 @@ def main():
         model1=model1,
         model2=model2,
         base_model=base_model,
+        balance_model=balance_model,
         tokenizer=tokenizer,
         eval_dir=eval_dir,
         batch_size=args.batch_size,
