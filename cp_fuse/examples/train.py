@@ -40,6 +40,7 @@ def parse_arguments():
     parser.add_argument("--learning_rate", type=float, default=5e-6, help="Learning rate for training")
     parser.add_argument("--quantize", action="store_true", help="Enable 8-bit quantization (LoRA)")
     parser.add_argument("--add_special_tokens", action="store_true", help="Add special tokens to the tokenizer")
+    parser.add_argument("--shuffle_data", action="store_true", help="Shuffle the training data")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument(
         "--gradient_accumulation_steps",
@@ -79,6 +80,8 @@ def load_datasets(args):
     datasets = {"train": train_full, "validation": validation}
     if args.split > 0:
         datasets["train"] = train_dataset[args.split - 1]
+    if args.shuffle_data:
+        datasets["train"] = datasets["train"].shuffle(seed=args.seed)
     print(f"Train set size: {len(datasets['train'])}. Validation set size: {len(datasets['validation'])}")
     return datasets
 
@@ -233,6 +236,8 @@ def main():
     print("first validation example:", validation_dataset.dataset[0])
     model = init_model(args, tokenizer)
     output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}"
+    if args.shuffle_data:
+        output_dir += "_seed_" + str(args.seed)
     training_args = create_training_args(args, output_dir, max_steps)
     trainer = Trainer(
         model=model if args.quantize else model.to(torch.bfloat16),

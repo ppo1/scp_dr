@@ -17,7 +17,14 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from torch.utils.data import DataLoader
 from transformers import GenerationConfig
 
-def log_reg_bound(logits1, logits2):
+
+def log_rel_bound(logits1, logits2):
+    logits1 = rlogits(logits1)
+    logits2 = rlogits(logits2)
+    return torch.mean(torch.abs(logits1 - logits2), dim=-1) / 2.0
+
+
+def log_raw_bound(logits1, logits2):
     probs1 = torch.softmax(logits1, dim=-1)
     probs2 = torch.softmax(logits2, dim=-1)
     diff = torch.abs(probs1 - probs2)
@@ -176,20 +183,21 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, r
         stats['loss_difference_new'] = diff_loss_new.cpu().numpy().flatten()
         stats['loss_difference_base'] = (loss1 - loss_base).cpu().numpy().flatten()
         stats['loss_difference_base_new'] = (loss1_new - loss_base).cpu().numpy().flatten()
+    stats['LogRelBound'] = log_rel_bound(logits1, logits2).cpu().numpy().flatten()
+    stats['LogRawBound'] = log_raw_bound(logits1, logits2).cpu().numpy().flatten()
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
-    stats['LogRegBound'] = log_reg_bound(logits1, logits2).cpu().numpy().flatten()
     stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy().flatten()
     stats['std'] = torch.std(diff, dim=-1).cpu().numpy().flatten()
     stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy().flatten()
     stats['min'] = torch.min(diff, dim=-1).values.cpu().numpy().flatten()
     stats['median'] = torch.median(diff, dim=-1).values.cpu().numpy().flatten()
-    stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy().flatten()
-    stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy().flatten()
-    stats['90th_percentile'] = torch.quantile(diff, 0.90, dim=-1).cpu().numpy().flatten()
-    stats['95th_percentile'] = torch.quantile(diff, 0.95, dim=-1).cpu().numpy().flatten()
-    stats['99th_percentile'] = torch.quantile(diff, 0.99, dim=-1).cpu().numpy().flatten()
-    stats['99.9th_percentile'] = torch.quantile(diff, 0.999, dim=-1).cpu().numpy().flatten()
-    stats['99.99th_percentile'] = torch.quantile(diff, 0.9999, dim=-1).cpu().numpy().flatten()
+    # stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy().flatten()
+    # stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy().flatten()
+    # stats['90th_percentile'] = torch.quantile(diff, 0.90, dim=-1).cpu().numpy().flatten()
+    # stats['95th_percentile'] = torch.quantile(diff, 0.95, dim=-1).cpu().numpy().flatten()
+    # stats['99th_percentile'] = torch.quantile(diff, 0.99, dim=-1).cpu().numpy().flatten()
+    # stats['99.9th_percentile'] = torch.quantile(diff, 0.999, dim=-1).cpu().numpy().flatten()
+    # stats['99.99th_percentile'] = torch.quantile(diff, 0.9999, dim=-1).cpu().numpy().flatten()
     stats['amount_equal_0'] = (diff == 0).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_01'] = (diff > 0.1).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_03'] = (diff > 0.3).float().mean(dim=-1).cpu().numpy().flatten()
@@ -197,6 +205,8 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, r
     stats['amount_greater_than_1'] = (diff > 1).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_2'] = (diff > 2).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_3'] = (diff > 3).float().mean(dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_5'] = (diff > 5).float().mean(dim=-1).cpu().numpy().flatten()
+    stats['amount_greater_than_10'] = (diff > 10).float().mean(dim=-1).cpu().numpy().flatten()
 
     # thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
     # for t in thresholds:
