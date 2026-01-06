@@ -1,4 +1,5 @@
 import argparse
+import os
 
 import torch
 from examples.config import DATA_DIR_CACHE
@@ -27,7 +28,7 @@ def parse_arguments():
         default=2048,
         help="Sequence length for the model input",
     )
-    parser.add_argument("--n_train_samples", type=int, default=9000, help="Number of training samples")
+    parser.add_argument("--n_train_samples", type=int, default=9000, help="Number of training samples per split")
     parser.add_argument(
         "--num_splits",
         type=int,
@@ -75,7 +76,7 @@ def load_datasets(args):
     """
     dataloader = DatasetLoader()
     train_dataset, train_full, validation = dataloader.load_or_create_datasets(
-        dataset_name=args.dataset_name, ntrain=args.n_train_samples, k=args.num_splits
+        dataset_name=args.dataset_name, ntrain=args.n_train_samples * args.num_splits, k=args.num_splits
     )
     datasets = {"train": train_full, "validation": validation}
     if args.split > 0:
@@ -113,12 +114,15 @@ def prepare_datasets(datasets, tokenizer, args):
     """
     chars_per_token = chars_token_ratio(datasets["train"], tokenizer)
     print(f"Character to token ratio: {chars_per_token:.2f}")
+    total_tokens = get_total_tokens(datasets["train"], tokenizer)
+    seq_length = min(args.seq_length, total_tokens)
+    print(f"Using sequence length: {seq_length}")
     train_dataset = ConstantLengthDataset(
         tokenizer=tokenizer,
         dataset=datasets["train"],
         infinite=True,
         chars_per_token=chars_per_token,
-        seq_length=args.seq_length,
+        seq_length=seq_length,
         num_of_sequences=512,
     )
     validation_dataset = ConstantLengthDataset(
@@ -126,11 +130,11 @@ def prepare_datasets(datasets, tokenizer, args):
         dataset=datasets["validation"],
         infinite=False,
         chars_per_token=chars_per_token,
-        seq_length=args.seq_length,
+        seq_length=seq_length,
         num_of_sequences=512,
     )
-    total_tokens = get_total_tokens(datasets["train"], tokenizer)
-    training_examples = total_tokens // args.seq_length
+    
+    training_examples = (total_tokens -1 ) // seq_length + 1
     effective_batch_size = args.batch_size * args.gradient_accumulation_steps
     max_steps = max(1, int(training_examples / effective_batch_size * args.epochs))
     print(f"Total tokens: {total_tokens}, Training examples: {training_examples}, Max steps: {max_steps}")
@@ -234,10 +238,15 @@ def main():
     train_dataset, validation_dataset, max_steps = prepare_datasets(datasets, tokenizer, args)
     print("first training example:", train_dataset.dataset[0])
     print("first validation example:", validation_dataset.dataset[0])
-    model = init_model(args, tokenizer)
-    output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}"
+    
+    output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}_epochs_{args.epochs}"
     if args.shuffle_data:
         output_dir += "_seed_" + str(args.seed)
+    
+    # if output directory exists, exit to avoid overwriting
+    if os.path.exists(output_dir):
+        print(f"Warning: Model {output_dir} already exists. Training will overwrite.")
+    model = init_model(args, tokenizer)
     training_args = create_training_args(args, output_dir, max_steps)
     trainer = Trainer(
         model=model if args.quantize else model.to(torch.bfloat16),

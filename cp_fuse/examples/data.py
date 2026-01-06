@@ -228,6 +228,11 @@ class ConstantLengthDataset(IterableDataset):
                 input_ids = all_token_ids[i : i + self.seq_length]
                 if len(input_ids) == self.seq_length:
                     examples.append(input_ids)
+                else:
+                    assert len(input_ids) < self.seq_length
+                    # add eos padding if needed
+                    input_ids = input_ids + [self.tokenizer.eos_token_id] * (self.seq_length - len(input_ids))
+                    examples.append(input_ids)
             random.shuffle(examples)
             for input_ids in examples:
                 self.current_size += 1
