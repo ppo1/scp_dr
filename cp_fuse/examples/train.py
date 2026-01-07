@@ -217,7 +217,7 @@ def create_training_args(args, output_dir, max_steps):
         bf16=False,
         optim="adamw_bnb_8bit",
         seed=args.seed,
-        warmup_steps=50,
+        warmup_steps=min(50, max_steps // 2),
         neftune_noise_alpha=args.neftune_noise_alpha,
         max_grad_norm=2.0,
     )

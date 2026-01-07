@@ -5,6 +5,7 @@ import time
 from typing import Any, List, Optional, Tuple
 import pandas as pd
 from tqdm import tqdm
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -15,7 +16,6 @@ from examples.utils import keep_question_answer, print_gpu_utilization, split_te
 from examples.metrics import plot_histogram
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from torch.utils.data import DataLoader
-from transformers import GenerationConfig
 
 
 def log_rel_bound(logits1, logits2):
@@ -63,6 +63,7 @@ def parse_arguments():
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
     parser.add_argument("--logits1", type=str, help="Path to the logits1 file")
     parser.add_argument("--logits2", type=str, help="Path to the logits2 file")
+    parser.add_argument("--logits_base", type=str, help="Path to the logits_base file")
     parser.add_argument("--balance_checkpoint", type=str, help="Path to the balance model checkpoint for balancing")
     parser.add_argument("--base_model_checkpoint", type=str, help="Path to the base model checkpoint for base smoothing")
     parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
@@ -73,7 +74,6 @@ def parse_arguments():
     parser.add_argument("--k", type=int, default=10, help="Base smoothing parameter k")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
     parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
-    parser.add_argument("--multi_model_logits", action="store_true", help="logits files contain logits of multiple models to be averaged")
     return parser.parse_args()
 
 
@@ -89,51 +89,58 @@ def init_tokenizer(model_checkpoint):
     return tokenizer
 
 
+def load_model(path, tokenizer, is_logits=False, name="model"):
+    if not is_logits:
+        print(f"Loading {name} from: {path}")
+        model = AutoModelForCausalLM.from_pretrained(
+            path, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
+        ).half()
+        model.resize_token_embeddings(len(tokenizer))
+    else:
+        path = Path(path)
+        if path.is_dir():
+            print(f"Loading {name} logits from directory: {path}")
+            logits_list = []
+            for file in sorted(os.listdir(path)):
+                if file.endswith(".pt"):
+                    print(f"Loading logits file: {file}")
+                    logits = torch.load(os.path.join(path, file))
+                    logits_list.append(logits)
+            model = logits_list
+        else:
+            print(f"Loading {name} logits from {path}")
+            model = torch.load(path)
+    return model
+
 def load_models(args, tokenizer):
     """
     Loads the primary model or CPModel based on provided arguments.
     """
     model1 = None
     if args.model_checkpoint1:
-        print(f"Loading model1 from: {args.model_checkpoint1}")
-        model1 = AutoModelForCausalLM.from_pretrained(
-            args.model_checkpoint1, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
-        ).half()
-        model1.resize_token_embeddings(len(tokenizer))
+        model1 = load_model(args.model_checkpoint1, tokenizer, name="model1")
     elif args.logits1:
-        print(f"Loaded model1 logits from {args.logits1}")
-        model1 = torch.load(args.logits1)
+        model1 = load_model(args.logits1, tokenizer, is_logits=True, name="model1")
     else:
         raise ValueError("Either model_checkpoint1 or logits1 must be provided.")
 
     model2 = None
     if args.model_checkpoint2:
-        print(f"Loading model2 from: {args.model_checkpoint2}")
-        model2 = AutoModelForCausalLM.from_pretrained(
-            args.model_checkpoint2, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
-        ).half()
-        model2.resize_token_embeddings(len(tokenizer))
+        model2 = load_model(args.model_checkpoint2, tokenizer, name="model2")
     elif args.logits2:
-        print(f"Loaded model2 logits from {args.logits2}")
-        model2 = torch.load(args.logits2)
+        model2 = load_model(args.logits2, tokenizer, is_logits=True, name="model2")
     elif not args.model_checkpoint1:
         raise ValueError("Either model_checkpoint2 or logits2 must be provided when model_checkpoint1 is not provided.")
 
     base_model = None
     if args.base_model_checkpoint:
-        print(f"Loading base model from {args.base_model_checkpoint}")
-        base_model = AutoModelForCausalLM.from_pretrained(
-            args.base_model_checkpoint, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
-        ).half()
-        base_model.resize_token_embeddings(len(tokenizer))
+        base_model = load_model(args.base_model_checkpoint, tokenizer, name="base_model")
+    elif args.logits_base:
+        base_model = load_model(args.logits_base, tokenizer, is_logits=True, name="base_model")
     
     balance_model = None
     if args.balance_checkpoint:
-        print(f"Loading balance model from {args.balance_checkpoint}")
-        balance_model = AutoModelForCausalLM.from_pretrained(
-            args.balance_checkpoint, device_map="auto", torch_dtype=torch.float16, trust_remote_code=True
-        ).half()
-        balance_model.resize_token_embeddings(len(tokenizer))
+        balance_model = load_model(args.balance_checkpoint, tokenizer, name="balance_model")
         
     return model1, model2, base_model, balance_model
 
@@ -191,7 +198,7 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, r
     if base_logits is not None:
         stats['loss_difference_base'] = (loss1 - loss_base).cpu().numpy().flatten()
     else:
-        stats['loss_difference_base'] = [float('nan')] * diff_loss.shape[0]
+        stats['loss_difference_base'] = torch.zeros_like(loss1).cpu().numpy().flatten()
     stats['LogRelBound'] = log_rel_bound(logits1, logits2).cpu().numpy().flatten()
     stats['LogRawBound'] = log_raw_bound(logits1, logits2).cpu().numpy().flatten()
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
@@ -236,7 +243,7 @@ def per_token_log_prob(logits, labels, ignore_index=-100):
     return -loss_per_token
 
 def compute_lc_statistics(model1, model2, base_model, balance_model, data, tokenizer, batch=16, 
-                          system_prompt=False, relative=True, k=10, multi_model_logits=False):
+                          system_prompt=False, relative=True, k=10):
     data = data.map(split_text)
     dataloader = DataLoader(
         data,
@@ -270,8 +277,9 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             if type(model1) == list:
                 outputs1 = None
                 logits1 = model1[counter - 1]
-                if multi_model_logits:
+                if type(logits1) == list:
                     for i in range(1, len(logits1)):
+                        logits1[i] = logits1[i]
                         logits1[0] += logits1[i]
                     logits1 = logits1[0] / len(logits1)
             else:
@@ -284,8 +292,9 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
                 if type(model2) == list:
                     outputs2 = None
                     logits2 = model2[counter - 1]
-                    if multi_model_logits:
+                    if type(logits2) == list:
                         for i in range(1, len(logits2)):
+                            logits2[i] = logits2[i]
                             logits2[0] += logits2[i]
                         logits2 = logits2[0] / len(logits2)
                 else:
@@ -307,6 +316,9 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             if logits2 is not None:
                 all_stats.append(logit_compare_stats(logits1, logits2, base_logits, balance_logits, 
                                                      labels, relative=relative, k=k))
+            else:
+                # save logits1 only
+                all_logits.append(logits1)
             del (
                 logits1,
                 logits2,
@@ -334,11 +346,13 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
         for k,v in combined_stats.items():
             print(f"{k}: {len(v)}")
         df = pd.DataFrame(combined_stats)
+    if len(all_logits) == 0:
+        all_logits = None
     return df, all_logits
 
 
 def evaluate_datasets(train_dataset, validation, model1, model2, base_model, balance_model, 
-                      tokenizer, eval_dir, batch_size, relative=True, k=10, multi_model_logits=False):
+                      tokenizer, eval_dir, batch_size, relative=True, k=10):
     """
     Evaluates multiple datasets and saves results to CSV files.
     """
@@ -352,11 +366,10 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
         start_time = time.time()
         eval_res, logits = compute_lc_statistics(model1=model1, model2=model2, base_model=base_model, 
                                                  balance_model=balance_model, data=data, tokenizer=tokenizer, 
-                                                 batch=batch_size, relative=relative, k=k, 
-                                                 multi_model_logits=multi_model_logits)
-        assert(eval_res or logits)
-        assert(not (eval_res and logits))
-        if eval_res:
+                                                 batch=batch_size, relative=relative, k=k)
+        assert(eval_res is None or logits is None)
+        assert(not (eval_res is None and logits is None))
+        if eval_res is not None:
             eval_res.to_csv(file_name)
             main_res = eval_res[['LogRelBound', 'LogRawBound', 'MAE', 'loss', 'loss_difference', 'loss_difference_base', 
                                  'amount_equal_0', 'amount_greater_than_01', 'amount_greater_than_1']].describe(percentiles=[0.999])
@@ -384,7 +397,7 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
                 "Frequency",
             )
             print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
-        if logits:
+        if logits is not None:
             torch.save(logits, os.path.join(eval_dir, f"logits_{name}.pt"))
             print(f"Logits saved to {os.path.join(eval_dir, f'logits_{name}.pt')}")
             print(f"Time to save logits: {time.time() - start_time:.2f} seconds.")
@@ -440,7 +453,6 @@ def main():
         batch_size=args.batch_size,
         relative=args.use_relative_probs,
         k=args.k,
-        multi_model_logits=args.multi_model_logits,
     )
 
 
