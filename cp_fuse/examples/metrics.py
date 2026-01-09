@@ -227,13 +227,18 @@ def plot_and_analyze_data(eval_dir, eval_results):
             f.write("\n")
 
 
-def plot_histogram(df, column, eval_dir, run, color, title, xlabel, ylabel):
+def plot_histogram(df, columns, eval_dir, run, color, title, xlabel, ylabel, labels=None):
     import matplotlib.pyplot as plt
 
+    if type(columns) is not list:
+        columns = [columns]
     plt.figure()
-    plt.hist(df[column], bins=50, color=color, alpha=0.7)
+    for i,column in enumerate(columns):
+        plt.hist(df[column], bins=50, color=color, alpha=0.7, label=labels[i] if labels else '')
     plt.title(title)
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
-    plt.savefig(os.path.join(eval_dir, f"{column}_{run}.png"))
+    if labels:
+        plt.legend()
+    plt.savefig(os.path.join(eval_dir, f"{title}_{run}.png"))
     plt.close()

@@ -61,6 +61,7 @@ def parse_arguments():
     parser = argparse.ArgumentParser(description="Evaluation script for CP_Fuse models")
     parser.add_argument("--model_checkpoint1", type=str, help="Path to the first model checkpoint")
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
+    parser.add_argument("--model_for_tokenizer", type=str, help="Path to a model checkpoint used for tokenizer only")
     parser.add_argument("--logits1", type=str, help="Path to the logits1 file")
     parser.add_argument("--logits2", type=str, help="Path to the logits2 file")
     parser.add_argument("--logits_base", type=str, help="Path to the logits_base file")
@@ -74,6 +75,7 @@ def parse_arguments():
     parser.add_argument("--k", type=int, default=10, help="Base smoothing parameter k")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
     parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
+    parser.add_argument("--save_const_logit_vec", action="store_true", help="save the average of all logits vectors")
     return parser.parse_args()
 
 
@@ -98,18 +100,32 @@ def load_model(path, tokenizer, is_logits=False, name="model"):
         model.resize_token_embeddings(len(tokenizer))
     else:
         path = Path(path)
-        if path.is_dir():
-            print(f"Loading {name} logits from directory: {path}")
-            logits_list = []
-            for file in sorted(os.listdir(path)):
-                if file.endswith(".pt"):
-                    print(f"Loading logits file: {file}")
-                    logits = torch.load(os.path.join(path, file))
-                    logits_list.append(logits)
-            model = logits_list
-        else:
-            print(f"Loading {name} logits from {path}")
-            model = torch.load(path)
+        assert(path.is_dir())
+        print(f"Loading {name} logits from directory: {path}")
+        logits_train = []
+        logits_validation = []
+        for file in sorted(os.listdir(path)):
+            if file.endswith("train.pt"):
+                print(f"Loading train logits file: {file}")
+                logits = torch.load(os.path.join(path, file))
+                logits_train.append(logits)
+            elif file.endswith("validation.pt"):
+                print(f"Loading validation logits file: {file}")
+                logits = torch.load(os.path.join(path, file))
+                logits_validation.append(logits)
+            elif file.endswith("const_logit_vec.pt"):
+                print(f"Loading constant logits vector file: {file}")
+                logits = torch.load(os.path.join(path, file))
+                logits_train.append([logits])
+                logits_validation.append([logits])
+        assert(len(logits_train) > 0)
+        print("len logits:", len(logits_train))
+        print("len logits[0]:", len(logits_train[0]))
+        assert(len(logits_train) == len(logits_validation))
+        if len(logits_train) == 1:
+            logits_train = logits_train[0]
+            logits_validation = logits_validation[0]
+        model = {'train': logits_train, 'validation': logits_validation}
     return model
 
 def load_models(args, tokenizer):
@@ -276,12 +292,13 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             # Get logits and loss from both models
             if type(model1) == list:
                 outputs1 = None
-                logits1 = model1[counter - 1]
-                if type(logits1) == list:
-                    for i in range(1, len(logits1)):
-                        logits1[i] = logits1[i]
-                        logits1[0] += logits1[i]
-                    logits1 = logits1[0] / len(logits1)
+                if type(model1[0]) == list:
+                    res = torch.zeros_like(model1[0][counter-1])
+                    for i in range(len(model1)):
+                        res += model1[i][counter - 1]
+                    logits1 = res / len(model1)
+                else:
+                    logits1 = model1[counter - 1]
             else:
                 outputs1 = model1(**batch_tensors, return_dict=True)
                 logits1 = outputs1.logits
@@ -291,12 +308,13 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             if model2 is not None:
                 if type(model2) == list:
                     outputs2 = None
-                    logits2 = model2[counter - 1]
-                    if type(logits2) == list:
-                        for i in range(1, len(logits2)):
-                            logits2[i] = logits2[i]
-                            logits2[0] += logits2[i]
-                        logits2 = logits2[0] / len(logits2)
+                    if type(model2[0]) == list:
+                        res = torch.zeros_like(model2[0][counter-1])
+                        for i in range(len(model2)):
+                            res += model2[i][counter - 1]
+                        logits2 = res / len(model2)
+                    else:
+                        logits2 = model2[counter - 1]
                 else:
                     outputs2 = model2(**batch_tensors, return_dict=True)
                     logits2 = outputs2.logits
@@ -304,8 +322,16 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             base_outputs = None
             base_logits = None
             if base_model is not None:
-                base_outputs = base_model(**batch_tensors, labels=labels, return_dict=True)
-                base_logits = base_outputs.logits
+                if type(base_model) == list:
+                    base_outputs = None
+                    if len(base_model) == 1:
+                        base_logits = base_model[0].expand_as(logits1)
+                    else:
+                        base_logits = base_model[counter - 1]
+                    
+                else:
+                    base_outputs = base_model(**batch_tensors, labels=labels, return_dict=True)
+                    base_logits = base_outputs.logits
             
             balance_outputs = None
             balance_logits = None
@@ -352,7 +378,7 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
 
 
 def evaluate_datasets(train_dataset, validation, model1, model2, base_model, balance_model, 
-                      tokenizer, eval_dir, batch_size, relative=True, k=10):
+                      tokenizer, eval_dir, batch_size, relative=True, k=10, save_const_logit_vec=False):
     """
     Evaluates multiple datasets and saves results to CSV files.
     """
@@ -364,8 +390,20 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
         
         print(f"Evaluating {name} set...")
         start_time = time.time()
-        eval_res, logits = compute_lc_statistics(model1=model1, model2=model2, base_model=base_model, 
-                                                 balance_model=balance_model, data=data, tokenizer=tokenizer, 
+        if type(model1) == dict:
+            curr_model1 = model1[name]
+        else:
+            curr_model1 = model1
+        if type(model2) == dict:
+            curr_model2 = model2[name]
+        else:
+            curr_model2 = model2
+        if type(base_model) == dict:
+            curr_base_model = base_model[name]
+        else:
+            curr_base_model = base_model
+        eval_res, logits = compute_lc_statistics(model1=curr_model1, model2=curr_model2, base_model=curr_base_model, 
+                                                 balance_model=balance_model, data=data, tokenizer=tokenizer,
                                                  batch=batch_size, relative=relative, k=k)
         assert(eval_res is None or logits is None)
         assert(not (eval_res is None and logits is None))
@@ -378,28 +416,40 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
             print(eval_res.describe(percentiles=[0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 0.9999]))
             plot_histogram(
                 eval_res,
-                'amount_greater_than_01',
+                ['LogRelBound', 'LogRawBound'],
                 eval_dir,
                 name,
                 "blue",
-                "amount_greater_than_01",
-                "amount_greater_than_01",
+                "$k_x$ histograms",
+                "$k_x$",
                 "Frequency",
+                labels=['$\Delta_m$', '$\Delta_r$']
             )
             plot_histogram(
                 eval_res,
-                'amount_greater_than_1',
+                ['amount_greater_than_01', 'amount_greater_than_1'],
                 eval_dir,
                 name,
                 "blue",
-                "amount_greater_than_1",
-                "amount_greater_than_1",
+                "> histograms",
+                "Fraction",
                 "Frequency",
+                labels=['> 0.1', '> 1']
             )
             print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
         if logits is not None:
-            torch.save(logits, os.path.join(eval_dir, f"logits_{name}.pt"))
-            print(f"Logits saved to {os.path.join(eval_dir, f'logits_{name}.pt')}")
+            save_path = eval_dir + f"_{name}.pt"
+            if save_const_logit_vec:
+                const_logit_vec = torch.mean(logits[0],dim=-2, keepdim=True)
+                for logit in logits[1:]:
+                    const_logit_vec += torch.mean(logit,dim=-2, keepdim=True)
+                const_logit_vec /= len(logits)
+                logits = const_logit_vec
+                save_path = eval_dir + f"_const_logit_vec.pt"
+            else:
+                save_path = eval_dir + f"_{name}.pt"
+            torch.save(logits, save_path)
+            print(f"Logits saved to {save_path}")
             print(f"Time to save logits: {time.time() - start_time:.2f} seconds.")
         del eval_res
         del logits
@@ -415,7 +465,10 @@ def main():
     print("LC evaluation configuration:", args)
 
     # Initialize tokenizer
-    tokenizer = init_tokenizer(args.model_checkpoint1)
+    if args.model_for_tokenizer:
+        tokenizer = init_tokenizer(args.model_for_tokenizer)
+    else:
+        tokenizer = init_tokenizer(args.model_checkpoint1)
 
     # Load datasets
     dataloader = DatasetLoader()
@@ -436,10 +489,11 @@ def main():
         print("Model2 not provided. Calculating and saving logits for Model1")
         model_name = os.path.basename(args.model_checkpoint1.rstrip('/'))
         eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_logits_{model_name}")
+        os.makedirs(args.output_dir, exist_ok=True)
     else:
         prob_type = "relative" if args.use_relative_probs else "raw" 
         eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_{prob_type}_lc_evaluation")
-    os.makedirs(eval_dir, exist_ok=True)
+        os.makedirs(eval_dir, exist_ok=True)
     # Run evaluation
     evaluate_datasets(
         train_dataset=train_dataset,
@@ -453,6 +507,7 @@ def main():
         batch_size=args.batch_size,
         relative=args.use_relative_probs,
         k=args.k,
+        save_const_logit_vec=args.save_const_logit_vec,
     )
 
 
