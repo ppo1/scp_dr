@@ -233,8 +233,10 @@ def plot_histogram(df, columns, eval_dir, run, color, title, xlabel, ylabel, lab
     if type(columns) is not list:
         columns = [columns]
     plt.figure()
+    combined_data = np.hstack([df[c].to_numpy() for c in columns])
+    bins = np.histogram_bin_edges(combined_data, bins=50)
     for i,column in enumerate(columns):
-        plt.hist(df[column], bins=50, color=color, alpha=0.7, label=labels[i] if labels else '')
+        plt.hist(df[column], bins=bins, alpha=0.7, label=labels[i] if labels else '')
     plt.title(title)
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)

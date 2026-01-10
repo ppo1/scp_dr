@@ -52,7 +52,7 @@ def combine_with_base(logits, base_logits, k=10):
     # compute kth largest div using torch.kthvalue
     kth_largest_div = -torch.kthvalue(-divs, k+1, dim=-1).values.unsqueeze(-1)
 
-    return torch.where(divs > kth_largest_div, logits, base_logits)
+    return torch.where(divs > kth_largest_div, rlogits(logits), rlogits(base_logits))
 
 def parse_arguments():
     """
@@ -161,7 +161,8 @@ def load_models(args, tokenizer):
     return model1, model2, base_model, balance_model
 
 
-def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, relative=True, k=10):
+def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, 
+                        relative=True, k=10, logits_ste_estimate=None):
     """
     Compute statistics comparing two logit tensors, supporting both single and batch inputs.
     
@@ -200,7 +201,13 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, r
         diff_loss = loss1 - loss2
 
     diff = logits1 - logits2
+    if logits_ste_estimate is not None:
+        t_value = (diff / logits_ste_estimate).float()
     
+    # print("diff shape:", diff.shape)
+    # print("diff dtype:", diff.dtype)
+    # print("t_value shape:", t_value.shape)
+    # print("t_value dtype:", t_value.dtype)
     # Convert to float32 for quantile operations (quantile doesn't support float16)
     diff = diff.float()
     
@@ -215,6 +222,13 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, r
         stats['loss_difference_base'] = (loss1 - loss_base).cpu().numpy().flatten()
     else:
         stats['loss_difference_base'] = torch.zeros_like(loss1).cpu().numpy().flatten()
+    if logits_ste_estimate is not None:
+        stats['t_value_mean'] = torch.mean(t_value, dim=-1).cpu().numpy().flatten()
+        stats['t_value_std'] = torch.std(t_value, dim=-1).cpu().numpy().flatten()
+        stats['t_value_max'] = torch.max(t_value, dim=-1).values.cpu().numpy().flatten()
+        stats['t_value_95%'] = torch.quantile(t_value, 0.95, dim=-1).cpu().numpy().flatten()
+        stats['t_value_99%'] = torch.quantile(t_value, 0.99, dim=-1).cpu().numpy().flatten()
+        stats['t_value_99.9%'] = torch.quantile(t_value, 0.999, dim=-1).cpu().numpy().flatten()
     stats['LogRelBound'] = log_rel_bound(logits1, logits2).cpu().numpy().flatten()
     stats['LogRawBound'] = log_raw_bound(logits1, logits2).cpu().numpy().flatten()
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
@@ -290,13 +304,17 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
                 labels[labels == tokenizer.pad_token_id] = -100  # ignore padding in loss
 
             # Get logits and loss from both models
+            logits1_s = None
             if type(model1) == list:
                 outputs1 = None
                 if type(model1[0]) == list:
                     res = torch.zeros_like(model1[0][counter-1])
+                    res2 = torch.zeros_like(model1[0][counter-1])
                     for i in range(len(model1)):
                         res += model1[i][counter - 1]
+                        res2 += model1[i][counter - 1]**2
                     logits1 = res / len(model1)
+                    logits1_s = (res2 - (res**2 / len(model2)))
                 else:
                     logits1 = model1[counter - 1]
             else:
@@ -305,6 +323,7 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
 
             outputs2 = None
             logits2 = None
+            logits2_s = None
             if model2 is not None:
                 if type(model2) == list:
                     outputs2 = None
@@ -312,13 +331,20 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
                         res = torch.zeros_like(model2[0][counter-1])
                         for i in range(len(model2)):
                             res += model2[i][counter - 1]
+                            res2 += model2[i][counter - 1]**2
                         logits2 = res / len(model2)
+                        logits2_s = (res2 - (res**2 / len(model2)))
                     else:
                         logits2 = model2[counter - 1]
                 else:
                     outputs2 = model2(**batch_tensors, return_dict=True)
                     logits2 = outputs2.logits
-
+            
+            logits_ste_estimate = None
+            if logits1_s is not None and logits2_s is not None:
+                degrees_freedom = len(model1) + len(model2) - 2
+                logits_ste_estimate = (((logits1_s + logits2_s) / degrees_freedom) * (1. / len(model1) + 1. / len(model2))) ** 0.5
+          
             base_outputs = None
             base_logits = None
             if base_model is not None:
@@ -340,8 +366,8 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
                 balance_logits = balance_outputs.logits
 
             if logits2 is not None:
-                all_stats.append(logit_compare_stats(logits1, logits2, base_logits, balance_logits, 
-                                                     labels, relative=relative, k=k))
+                all_stats.append(logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, 
+                                relative=relative, k=k, logits_ste_estimate=logits_ste_estimate))
             else:
                 # save logits1 only
                 all_logits.append(logits1)
@@ -416,14 +442,14 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
             print(eval_res.describe(percentiles=[0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 0.9999]))
             plot_histogram(
                 eval_res,
-                ['LogRelBound', 'LogRawBound'],
+                ['LogRawBound', 'LogRelBound'],
                 eval_dir,
                 name,
                 "blue",
                 "$k_x$ histograms",
                 "$k_x$",
                 "Frequency",
-                labels=['$\Delta_m$', '$\Delta_r$']
+                labels=[r'$\Delta_m$', r'$\Delta_r$']
             )
             plot_histogram(
                 eval_res,
