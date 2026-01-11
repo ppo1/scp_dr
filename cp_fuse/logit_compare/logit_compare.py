@@ -65,6 +65,7 @@ def parse_arguments():
     parser.add_argument("--logits1", type=str, help="Path to the logits1 file")
     parser.add_argument("--logits2", type=str, help="Path to the logits2 file")
     parser.add_argument("--logits_base", type=str, help="Path to the logits_base file")
+    parser.add_argument("--logits_balance", type=str, help="Path to the logits_balance file")
     parser.add_argument("--balance_checkpoint", type=str, help="Path to the balance model checkpoint for balancing")
     parser.add_argument("--base_model_checkpoint", type=str, help="Path to the base model checkpoint for base smoothing")
     parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
@@ -157,6 +158,8 @@ def load_models(args, tokenizer):
     balance_model = None
     if args.balance_checkpoint:
         balance_model = load_model(args.balance_checkpoint, tokenizer, name="balance_model")
+    elif args.logits_balance:
+        balance_model = load_model(args.logits_balance, tokenizer, is_logits=True, name="balance_model")
         
     return model1, model2, base_model, balance_model
 
@@ -183,6 +186,9 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         logits2 = torch.min(logits2, balance_logits)
         logits1 = normalize_logits(logits1, relative)
         logits2 = normalize_logits(logits2, relative)
+        alpha0 = torch.min(logits1, balance_logits) - logits2
+        alpha1 = torch.min(logits2, balance_logits) - logits1
+        alpha = torch.max(alpha0, alpha1)
 
     loss1 = per_token_log_prob(logits1, labels)
     loss2 = per_token_log_prob(logits2, labels)
@@ -204,17 +210,9 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     if logits_ste_estimate is not None:
         t_value = (diff / logits_ste_estimate).float()
     
-    # print("diff shape:", diff.shape)
-    # print("diff dtype:", diff.dtype)
-    # print("t_value shape:", t_value.shape)
-    # print("t_value dtype:", t_value.dtype)
     # Convert to float32 for quantile operations (quantile doesn't support float16)
     diff = diff.float()
-    
-    # print all shapes
-    # print("shapes:", logits1.shape, logits2.shape, loss1.shape, loss2.shape, diff.shape, diff_loss.shape)
-    # compute stats: mean, std, max, min, median, 25th percentile, 75th percentile
-    # diff2prcnt for diff in [0, 0.01,0.03,0.1,0.3,1,3,10,30,100]
+
     stats = {}
     stats['loss'] = loss1.cpu().numpy().flatten()
     stats['loss_difference'] = diff_loss.cpu().numpy().flatten()
@@ -229,6 +227,11 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         stats['t_value_95%'] = torch.quantile(t_value, 0.95, dim=-1).cpu().numpy().flatten()
         stats['t_value_99%'] = torch.quantile(t_value, 0.99, dim=-1).cpu().numpy().flatten()
         stats['t_value_99.9%'] = torch.quantile(t_value, 0.999, dim=-1).cpu().numpy().flatten()
+    if balance_logits is not None:
+        stats['alpha_mean'] = torch.mean(alpha, dim=-1).cpu().numpy().flatten()
+        stats['alpha_max'] = torch.max(alpha, dim=-1).values.cpu().numpy().flatten()
+        stats['alpha0_max'] = torch.max(alpha0, dim=-1).values.cpu().numpy().flatten()
+        stats['alpha1_max'] = torch.max(alpha1, dim=-1).values.cpu().numpy().flatten()
     stats['LogRelBound'] = log_rel_bound(logits1, logits2).cpu().numpy().flatten()
     stats['LogRawBound'] = log_raw_bound(logits1, logits2).cpu().numpy().flatten()
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
@@ -272,6 +275,31 @@ def per_token_log_prob(logits, labels, ignore_index=-100):
     
     return -loss_per_token
 
+def get_logits_from_model(model, batch_tensors, counter, logits1=None):
+    outputs = None
+    logits = None
+    logits_s = None
+    if model is not None:
+        if type(model) == list:
+            if len(model) == 1 and logits1 is not None:
+                if type(model[0]) == list:
+                    raise ValueError("len(model) == 1 but model[0] is a list")
+                logits = model[0].expand_as(logits1)
+            elif type(model[0]) == list:
+                res = torch.zeros_like(model[0][counter-1])
+                res2 = torch.zeros_like(model[0][counter-1])
+                for i in range(len(model)):
+                    res += model[i][counter - 1]
+                    res2 += model[i][counter - 1]**2
+                logits = res / len(model)
+                logits_s = (res2 - (res**2 / len(model)))
+            else:
+                logits = model[counter - 1]
+        else:
+            outputs = model(**batch_tensors, return_dict=True)
+            logits = outputs.logits
+    return outputs, logits, logits_s
+    
 def compute_lc_statistics(model1, model2, base_model, balance_model, data, tokenizer, batch=16, 
                           system_prompt=False, relative=True, k=10):
     data = data.map(split_text)
@@ -304,72 +332,24 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
                 labels[labels == tokenizer.pad_token_id] = -100  # ignore padding in loss
 
             # Get logits and loss from both models
-            logits1_s = None
-            if type(model1) == list:
-                outputs1 = None
-                if type(model1[0]) == list:
-                    res = torch.zeros_like(model1[0][counter-1])
-                    res2 = torch.zeros_like(model1[0][counter-1])
-                    for i in range(len(model1)):
-                        res += model1[i][counter - 1]
-                        res2 += model1[i][counter - 1]**2
-                    logits1 = res / len(model1)
-                    logits1_s = (res2 - (res**2 / len(model2)))
-                else:
-                    logits1 = model1[counter - 1]
-            else:
-                outputs1 = model1(**batch_tensors, return_dict=True)
-                logits1 = outputs1.logits
+            outputs1, logits1, logits1_s = get_logits_from_model(model1, batch_tensors, counter)
+            outputs2, logits2, logits2_s = get_logits_from_model(model2, batch_tensors, counter)
+            base_outputs, base_logits, _ = get_logits_from_model(base_model, batch_tensors, counter, logits1=logits1)
+            balance_outputs, balance_logits, _ = get_logits_from_model(balance_model, batch_tensors, counter)
 
-            outputs2 = None
-            logits2 = None
-            logits2_s = None
-            if model2 is not None:
-                if type(model2) == list:
-                    outputs2 = None
-                    if type(model2[0]) == list:
-                        res = torch.zeros_like(model2[0][counter-1])
-                        for i in range(len(model2)):
-                            res += model2[i][counter - 1]
-                            res2 += model2[i][counter - 1]**2
-                        logits2 = res / len(model2)
-                        logits2_s = (res2 - (res**2 / len(model2)))
-                    else:
-                        logits2 = model2[counter - 1]
-                else:
-                    outputs2 = model2(**batch_tensors, return_dict=True)
-                    logits2 = outputs2.logits
-            
             logits_ste_estimate = None
             if logits1_s is not None and logits2_s is not None:
                 degrees_freedom = len(model1) + len(model2) - 2
                 logits_ste_estimate = (((logits1_s + logits2_s) / degrees_freedom) * (1. / len(model1) + 1. / len(model2))) ** 0.5
           
-            base_outputs = None
-            base_logits = None
-            if base_model is not None:
-                if type(base_model) == list:
-                    base_outputs = None
-                    if len(base_model) == 1:
-                        base_logits = base_model[0].expand_as(logits1)
-                    else:
-                        base_logits = base_model[counter - 1]
-                    
-                else:
-                    base_outputs = base_model(**batch_tensors, labels=labels, return_dict=True)
-                    base_logits = base_outputs.logits
-            
-            balance_outputs = None
-            balance_logits = None
-            if balance_model is not None:
-                balance_outputs = balance_model(**batch_tensors, labels=labels, return_dict=True)
-                balance_logits = balance_outputs.logits
-
             if logits2 is not None:
                 all_stats.append(logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, 
                                 relative=relative, k=k, logits_ste_estimate=logits_ste_estimate))
             else:
                 # save logits1 only
+                if base_logits is not None:
+                    logits1 = combine_with_base(logits1, base_logits, k=k)
+                    logits1 = normalize_logits(logits1, relative)
                 all_logits.append(logits1)
             del (
                 logits1,
@@ -428,8 +408,12 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
             curr_base_model = base_model[name]
         else:
             curr_base_model = base_model
+        if type(balance_model) == dict:
+            curr_balance_model = balance_model[name]
+        else:
+            curr_balance_model = balance_model
         eval_res, logits = compute_lc_statistics(model1=curr_model1, model2=curr_model2, base_model=curr_base_model, 
-                                                 balance_model=balance_model, data=data, tokenizer=tokenizer,
+                                                 balance_model=curr_balance_model, data=data, tokenizer=tokenizer,
                                                  batch=batch_size, relative=relative, k=k)
         assert(eval_res is None or logits is None)
         assert(not (eval_res is None and logits is None))
