@@ -23,6 +23,16 @@ def rlogits(logits):
     m = torch.mean(logits, dim=-1, keepdim=True)
     return logits - m
 
+def combine_with_base(logits, base_logits, k=10):
+    # softmax logits:
+    probs = torch.softmax(logits, dim=-1)
+    divs =  probs * (logits - base_logits)
+
+    # compute kth largest div using torch.kthvalue
+    kth_largest_div = -torch.kthvalue(-divs, k+1, dim=-1).values.unsqueeze(-1)
+
+    return torch.where(divs > kth_largest_div, rlogits(logits), rlogits(base_logits))
+
 class CPModel:
     """CP-Fuse Model for text generation using two language models.
 
@@ -44,6 +54,8 @@ class CPModel:
         self,
         model1: torch.nn.Module,
         model2: torch.nn.Module,
+        base_model: torch.nn.Module = None,
+        smooth_k: int = 10,
         grid_size: int = 10,
         verbose: bool = False,
         fixed_coef: Optional[float] = None,
@@ -65,6 +77,8 @@ class CPModel:
         self.config = model1.config
         self.model1 = model1
         self.model2 = model2
+        self.base_model = base_model
+        self.smooth_k = smooth_k
         self.grid_size = grid_size
         self.verbose = verbose
         self.fixed_coef = fixed_coef
@@ -96,6 +110,7 @@ class CPModel:
         logits_warper: Optional[LogitsProcessorList] = None,
         grid_size: Optional[int] = None,
         parallelize: bool = False,
+        force_labels: torch.Tensor = None,
         **model_kwargs: Any,
     ) -> GenerateDecoderOnlyOutput:
         """Generate text sequences using the combined models.
@@ -146,6 +161,7 @@ class CPModel:
             grid_size=grid_size,
             step_solve=self.step_solve,
             do_sample=generation_config.do_sample,
+            force_labels=force_labels,
             **model_kwargs,
         )
 
@@ -320,6 +336,7 @@ class CPModel:
         return_dict_in_generate: bool = True,
         do_sample: bool = False,
         parallelize: bool = False,
+        force_labels: torch.Tensor = None,
         **model_kwargs: Any,
     ) -> GenerateDecoderOnlyOutput:
         """Perform greedy or sampling decoding for text generation.
@@ -359,8 +376,10 @@ class CPModel:
         model_kwargs["use_cache"] = True
         past_key_values1 = None
         past_key_values2 = None
+        past_key_values_base = None
         path_logprob1 = torch.zeros((batch_size, 1), device=self.device)
         path_logprob2 = torch.zeros((batch_size, 1), device=self.device)
+        path_logprob = torch.zeros((batch_size, 1), device=self.device)
         
         # Initialize CUDA streams if parallelize is True
         if parallelize:
@@ -397,14 +416,26 @@ class CPModel:
                 # Sequential execution
                 logits1, past_key_values1 = self.model_forward(self.model1, **input_ids1)
                 logits2, past_key_values2 = self.model_forward(self.model2, **input_ids2)
+            
+            logits_base = None
+            if self.base_model is not None:
+                input_ids_base = self.base_model.prepare_inputs_for_generation(
+                    input_ids, attention_mask=attention_mask, past_key_values=past_key_values_base, **model_kwargs
+                )
+                logits_base, past_key_values_base = self.model_forward(self.base_model, **input_ids_base)
+
 
             # Combine logits using optimized weights
             if step_count % step_solve == 0 or b0 is None:
-                b0, b1, b2 = self.solve_optimization(logits1, logits2, path_logprob1, path_logprob2, grid_size)
+                b0, b1, b2 = self.solve_optimization(logits1, logits2, path_logprob1, path_logprob2, 
+                                                     grid_size, logits_base=logits_base)
 
             # Next token selection
-            next_token_logits = self._get_logits(b0, b1, b2, logits1, logits2)
-            if do_sample:
+            next_token_logits = self._get_logits(b0, b1, b2, logits1, logits2, logits_base=logits_base)
+            
+            if force_labels is not None:
+                next_tokens = force_labels[step_count]
+            elif do_sample:
                 next_token_logits = logits_warper(input_ids, next_token_logits)
                 probabilities = F.softmax(next_token_logits, dim=-1)
                 next_tokens = torch.multinomial(probabilities, num_samples=1).squeeze(1)
@@ -426,6 +457,8 @@ class CPModel:
             # Update path log probabilities
             path_logprob1 += logits1.gather(-1, next_tokens.unsqueeze(-1))
             path_logprob2 += logits2.gather(-1, next_tokens.unsqueeze(-1))
+            path_logprob += next_token_logits.gather(-1, next_tokens.unsqueeze(-1))
+            
 
             if logits_list is not None:
                 logits_list.append(next_token_logits.cpu())
@@ -469,9 +502,10 @@ class CPModel:
             return GenerateDecoderOnlyOutput(
                 sequences=input_ids,
                 logits=logits,
+                scores=path_logprob,
             )
         return input_ids
-
+    
     def model_forward(
         self,
         model: torch.nn.Module,
@@ -511,6 +545,7 @@ class CPModel:
         path_logprob1: torch.Tensor,
         path_logprob2: torch.Tensor,
         grid_size: int,
+        logits_base: torch.Tensor = None
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Solve the optimization problem to find optimal weights.
 
@@ -529,7 +564,8 @@ class CPModel:
             b1 = self.fixed_coef * torch.ones_like(path_logprob1)
             b2 = (1 - self.fixed_coef) * torch.ones_like(path_logprob1)
         else:
-            b0, b1, b2 = self._optimize_grid(logits1, logits2, path_logprob1, path_logprob2, grid_size)
+            b0, b1, b2 = self._optimize_grid(logits1, logits2, path_logprob1, path_logprob2, 
+                                             grid_size, logits_base=logits_base)
         return b0, b1, b2
 
     def _get_logits(
@@ -539,6 +575,7 @@ class CPModel:
         b2: torch.Tensor,
         logits1: torch.Tensor,
         logits2: torch.Tensor,
+        logits_base: torch.Tensor = None,
     ) -> torch.Tensor:
         """Compute combined logits.
 
@@ -552,6 +589,17 @@ class CPModel:
         Returns:
             torch.Tensor: Combined logits.
         """
+        if logits_base is not None:
+            logits1 = combine_with_base(logits1, logits_base, self.smooth_k)
+            logits2 = combine_with_base(logits2, logits_base, self.smooth_k)
+
+        if self.use_relative_probs:
+            logits1 = rlogits(logits1)
+            logits2 = rlogits(logits2)
+        else:
+            logits1 = F.log_softmax(logits1, dim=-1)
+            logits2 = F.log_softmax(logits2, dim=-1)
+
         # Check if we're in grid search (b1 has more than 2 dimensions) or main loop
         if b1.dim() > 2:
             # Grid search case
@@ -563,9 +611,6 @@ class CPModel:
             if b0.dim() == 2:
                 b0 = b0.unsqueeze(1)  # [batch_size, 1, 1]
 
-            if self.use_relative_probs:
-                logits1 = rlogits(logits1)
-                logits2 = rlogits(logits2)
             if self.use_minimum:
                 combined_logits = torch.min(logits1, logits2)
             else:
@@ -576,9 +621,7 @@ class CPModel:
             b0 = b0.squeeze(-1)  # [batch_size]
             b1 = b1.squeeze(-1)  # [batch_size]
             b2 = b2.squeeze(-1)  # [batch_size]
-            if self.use_relative_probs:
-                logits1 = rlogits(logits1)
-                logits2 = rlogits(logits2)
+
             if self.use_minimum:
                 combined_logits = torch.min(logits1, logits2)
             else:
@@ -595,6 +638,7 @@ class CPModel:
         path_logprob1: torch.Tensor,
         path_logprob2: torch.Tensor,
         grid_size: int,
+        logits_base: torch.Tensor = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Optimize weights over a grid to minimize loss.
 
@@ -635,6 +679,9 @@ class CPModel:
         # Expand logits
         logits1_expanded = logits1.unsqueeze(1)  # Shape: [batch_size, 1, vocab_size]
         logits2_expanded = logits2.unsqueeze(1)  # Shape: [batch_size, 1, vocab_size]
+        logits_base_expanded = None
+        if logits_base is not None:
+            logits_base_expanded = logits_base.unsqueeze(1)
 
         # Compute loss for all combinations
         loss = self.objective(
@@ -645,6 +692,7 @@ class CPModel:
             logits2_expanded,
             path_logprob1,
             path_logprob2,
+            logits_base = logits_base_expanded
         )  # Shape: [batch_size, grid_size^2]
 
         # Find the minimal loss and corresponding indices for b1 and b2
@@ -664,6 +712,7 @@ class CPModel:
         logits2: torch.Tensor,
         path_logprob1: torch.Tensor,
         path_logprob2: torch.Tensor,
+        logits_base: torch.Tensor = None,
     ) -> torch.Tensor:
         """Compute the objective function for optimization.
 
@@ -680,7 +729,7 @@ class CPModel:
             torch.Tensor: Computed loss.
         """
         # Compute the combined log probabilities
-        probs_log = self._get_logits(b0, b1, b2, logits1, logits2)  # Shape: [batch_size, grid_size^2, vocab_size]
+        probs_log = self._get_logits(b0, b1, b2, logits1, logits2, logits_base=logits_base)  # Shape: [batch_size, grid_size^2, vocab_size]
         probs_log = probs_log - torch.logsumexp(probs_log, dim=-1, keepdim=True)
         probs = probs_log.exp()  # Shape: [batch_size, grid_size^2, vocab_size]
 

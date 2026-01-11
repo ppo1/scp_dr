@@ -38,6 +38,7 @@ setup(
             "train=examples.train:main",
             "evaluate=examples.evaluate:main",
             "logit_compare = logit_compare.logit_compare:main",
+            "attack = attack.attack:main",
         ],
     },
     extras_require={

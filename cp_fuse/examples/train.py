@@ -3,7 +3,7 @@ import os
 
 import torch
 from examples.config import DATA_DIR_CACHE
-from examples.data import ConstantLengthDataset, DatasetLoader, ensure_directories
+from examples.data import ConstantLengthDataset, DatasetLoader, ensure_directories, add_canaries
 from examples.utils import chars_token_ratio, get_total_tokens
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
@@ -67,6 +67,7 @@ def parse_arguments():
         default="./models",
         help="Directory to save model checkpoints",
     )
+    parser.add_argument("--amount_canaries", type=int, default=0, help="amount of canaries to insert to the train set")
     return parser.parse_args()
 
 
@@ -74,6 +75,7 @@ def load_datasets(args):
     """
     Loads or creates the datasets required for training and validation.
     """
+    freq2cans = None
     dataloader = DatasetLoader()
     train_dataset, train_full, validation = dataloader.load_or_create_datasets(
         dataset_name=args.dataset_name, ntrain=args.n_train_samples * args.num_splits, k=args.num_splits
@@ -81,10 +83,13 @@ def load_datasets(args):
     datasets = {"train": train_full, "validation": validation}
     if args.split > 0:
         datasets["train"] = train_dataset[args.split - 1]
+    if args.amount_canaries > 0:
+        datasets["train"], freq2cans = add_canaries(datasets["train"], args.amount_canaries, 
+                                                    can_len=3, can_freqs=(1,3,10), seed=args.seed + args.split - 1)
     if args.shuffle_data:
         datasets["train"] = datasets["train"].shuffle(seed=args.seed)
     print(f"Train set size: {len(datasets['train'])}. Validation set size: {len(datasets['validation'])}")
-    return datasets
+    return datasets, freq2cans
 
 
 def init_tokenizer(model_checkpoint, add_special_tokens=False):
@@ -233,7 +238,7 @@ def main():
     print("Training configuration:", args)
     print_gpu()
     ensure_directories()
-    datasets = load_datasets(args)
+    datasets, freq2cans = load_datasets(args)
     tokenizer = init_tokenizer(args.model_checkpoint, args.add_special_tokens)
     train_dataset, validation_dataset, max_steps = prepare_datasets(datasets, tokenizer, args)
     print("first training example:", train_dataset.dataset[0])
@@ -242,6 +247,12 @@ def main():
     output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}_epochs_{args.epochs}"
     if args.shuffle_data:
         output_dir += "_seed_" + str(args.seed)
+    
+    if args.amount_canaries > 0:
+        output_dir += "_can_" + str(args.amount_canaries)
+        canaries_path = f"{output_dir}/canaries_datasets"
+        freq2cans.save_to_disk(canaries_path)
+        print(f"saved canaries to: {canaries_path}")
     
     # if output directory exists, exit to avoid overwriting
     if os.path.exists(output_dir):

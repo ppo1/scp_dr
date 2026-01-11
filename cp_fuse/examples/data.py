@@ -5,7 +5,7 @@ import re
 from faker import Faker
 
 import torch
-from datasets import load_dataset, load_from_disk, Dataset, DatasetDict
+from datasets import load_dataset, load_from_disk, Dataset, DatasetDict, concatenate_datasets
 from examples.config import (
     DATA_DIR_CACHE,
     DATA_DIR_EVAL,
@@ -14,6 +14,26 @@ from examples.config import (
 )
 from torch.utils.data import IterableDataset
 
+def get_canaries(amount, can_len=3, seed=42):
+    fake = Faker()
+    fake.seed_instance(seed)
+    return [{"text": " ".join(fake.words(nb=can_len))} for _ in range(amount)]
+
+def create_freq2can(amount, can_len=3, can_freqs=(1,3,10), seed=42):
+    cans = get_canaries(amount, can_len=can_len, seed=seed)
+    can_ds = Dataset.from_list(cans)
+    ds_per_freq = [can_ds.shard(num_shards=len(can_freqs), index=i) for i in range(len(can_freqs))]
+    freq2cans = {}
+    for ds,k in zip(ds_per_freq, can_freqs):
+        freq2cans[str(k)] = ds
+    freq2cans = DatasetDict(freq2cans)
+    return freq2cans, ds_per_freq
+    
+def add_canaries(data, amount, can_len=3, can_freqs=(1,3,10), seed=42):
+    freq2cans, ds_per_freq = create_freq2can(amount, can_len, can_freqs, seed)
+    final_cans_ds = concatenate_datasets([concatenate_datasets([ds] * k) for ds,k in zip(ds_per_freq, can_freqs)])
+    return concatenate_datasets([data, final_cans_ds]).shuffle(seed=seed), freq2cans
+        
 
 # Utility function to ensure required directories exist
 def ensure_directories():
