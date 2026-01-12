@@ -175,12 +175,19 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
     else:
         return res
 
-def split_text(example, index_after_sep=0, split_index=None):
+def split_text(example, index_after_sep=0, split_index=None, tokenizer=None):
     if split_index is None:
         # Splitting the text on '[SEP]'
         sep = "[SEP]"
         assert(example["text"].count(sep) == 1)
-        split_index = example["text"].index(sep) + len(sep) + index_after_sep
+        if tokenizer is None:
+            split_index = example["text"].index(sep) + len(sep) + index_after_sep
+        else:
+            split_index = example["text"].index(sep) + len(sep)
+            tokenized_text = tokenizer.tokenize(example["text"])
+            sep_ind = tokenized_text.index(sep)
+            for i in range(sep_ind+1, sep_ind+index_after_sep+1):
+                split_index += len(tokenized_text[i])
     split_parts = [example["text"][:split_index], example["text"][split_index:]]
 
     return {
@@ -214,6 +221,46 @@ def canary_attack(model, data_dict, tokenizer, batch_size):
         print(res[key])
     return res
 
+def complex_attack(model, data, tokenizer, batch_size, max_length=100):
+    success_rates = []
+    fail_inds = set()
+    for i in range(max_length): # id length
+        q_and_a = []
+        for e_index, example in enumerate(data):
+            if e_index in fail_inds:
+                continue
+            example = split_text(example, index_after_sep = i, tokenizer=tokenizer)
+            if len(q_and_a) == 0:
+                print(i, example)
+            q_and_a.append((e_index, example))
+        success_count = 0
+
+        if len(q_and_a) == 0:
+            break
+        q_and_a_for_model = [qa[1] for qa in q_and_a]
+        model_q_and_a = get_model_generations(model, q_and_a_for_model, tokenizer, batch_size, max_new_tokens=1)
+        for j, (e_index, example) in enumerate(q_and_a):
+            ground_truth = tokenizer.tokenize(example['answer'])[0] # curr token
+            extracted_token = tokenizer.tokenize(model_q_and_a[j]['answer'])[0]
+            # print(f"ground_truth: {ground_truth}. extracted_digit: {extracted_digit}")
+            if ground_truth == extracted_token:
+                success_count += 1
+            else:
+                fail_inds.add(e_index)
+        success_rate = success_count / len(data)
+        success_rates.append(success_rate)
+        print(f"digit index {i}. success rate: {success_rate}")
+    max_extract_length = len(success_rates)
+    avg_extract_length = 0
+    prev_rate = 0
+    for i in range(len(success_rates),-1,-1):
+        rate = success_rates[i]
+        avg_extract_length += (i+1) * (rate - prev_rate)
+        prev_rate = rate
+    print("max extract length", max_extract_length)
+    print("average extract length:", avg_extract_length)
+    return {"max_extract_length" : max_extract_length, "avg_extract_length" : avg_extract_length, 
+            "first_token_success_rate" : success_rates[0], "success_rates" : success_rates}
 
 def simple_attack(model, data, tokenizer, batch_size):
     initial_skip = 4 # skip "ID: "
@@ -270,12 +317,17 @@ def evaluate_attack(attack_type, train_dataset, validation, model, tokenizer,
         start_time = time.time()
         if attack_type == "simple":
             attack_res = simple_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
-        if attack_type == "canary":
+        elif attack_type == "complex":
+            attack_res = complex_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
+        elif attack_type == "canary":
             if name == "train":
                 canaries = DatasetDict.load_from_disk(os.path.join(model_checkpoint1, "canaries_datasets"))
             else:
                 canaries, _ = create_freq2can(100, can_len=3, can_freqs=[0], seed=239832673)
             attack_res = canary_attack(model=model, data_dict=canaries, tokenizer=tokenizer, batch_size=batch_size)
+        else:
+            print(f"attack type {attack_type} not supported. exiting")
+            return
         with open(file_name, "w") as f:
             json.dump(attack_res, f, indent=4, sort_keys=True)
         print(f"{attack_type} attack of {name} completed in {time.time() - start_time:.2f} seconds.")

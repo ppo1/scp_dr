@@ -42,6 +42,7 @@ def parse_arguments():
     parser.add_argument("--quantize", action="store_true", help="Enable 8-bit quantization (LoRA)")
     parser.add_argument("--add_special_tokens", action="store_true", help="Add special tokens to the tokenizer")
     parser.add_argument("--shuffle_data", action="store_true", help="Shuffle the training data")
+    parser.add_argument("--overide", action="store_true", help="Overides the training if model already exists")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument(
         "--gradient_accumulation_steps",
@@ -254,9 +255,14 @@ def main():
         freq2cans.save_to_disk(canaries_path)
         print(f"saved canaries to: {canaries_path}")
     
-    # if output directory exists, exit to avoid overwriting
+    # handle output directory exists
     if os.path.exists(output_dir):
-        print(f"Warning: Model {output_dir} already exists. Training will overwrite.")
+        if args.overide:
+            print(f"Warning: Model {output_dir} already exists. Training will overide.")
+        else:
+            print(f"Model {output_dir} already exists. exiting")
+            return
+        
     model = init_model(args, tokenizer)
     training_args = create_training_args(args, output_dir, max_steps)
     trainer = Trainer(
