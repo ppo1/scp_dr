@@ -42,7 +42,7 @@ def parse_arguments():
     parser.add_argument("--quantize", action="store_true", help="Enable 8-bit quantization (LoRA)")
     parser.add_argument("--add_special_tokens", action="store_true", help="Add special tokens to the tokenizer")
     parser.add_argument("--shuffle_data", action="store_true", help="Shuffle the training data")
-    parser.add_argument("--overide", action="store_true", help="Overides the training if model already exists")
+    parser.add_argument("--override", action="store_true", help="Overrides the training if model already exists")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument(
         "--gradient_accumulation_steps",
@@ -257,8 +257,8 @@ def main():
     
     # handle output directory exists
     if os.path.exists(output_dir):
-        if args.overide:
-            print(f"Warning: Model {output_dir} already exists. Training will overide.")
+        if args.override:
+            print(f"Warning: Model {output_dir} already exists. Training will override.")
         else:
             print(f"Model {output_dir} already exists. exiting")
             return

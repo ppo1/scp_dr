@@ -6,6 +6,7 @@ from typing import Any, List, Optional, Tuple
 import pandas as pd
 from tqdm import tqdm
 from pathlib import Path
+import json
 
 import torch
 import torch.nn.functional as F
@@ -16,21 +17,33 @@ from examples.utils import keep_question_answer, print_gpu_utilization, split_te
 from examples.metrics import plot_histogram
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from torch.utils.data import DataLoader
+import matplotlib.pyplot as plt
 
+def z_div(lp0, lp1, lq, relative):
+    lp0 = normalize_logits(lp0, relative)
+    lp1 = normalize_logits(lp1, relative)
+    lq = normalize_logits(lq, relative)
+    p0 = torch.exp(lp0)
+    p1 = torch.exp(lp1)
+    q = torch.exp(lq)
+    r0 = torch.min(p0, q)
+    r1 = torch.min(p1, q)
+    z0 = torch.sum(r0, dim=-1)
+    z1 = torch.sum(r1, dim=-1)
+    return torch.log(z0 / z1)
 
 def log_rel_bound(logits1, logits2):
     logits1 = rlogits(logits1)
     logits2 = rlogits(logits2)
     return torch.mean(torch.abs(logits1 - logits2), dim=-1) / 2.0
 
-
 def log_raw_bound(logits1, logits2):
-    probs1 = torch.softmax(logits1, dim=-1)
-    probs2 = torch.softmax(logits2, dim=-1)
+    probs1 = torch.softmax(logits1.float(), dim=-1)
+    probs2 = torch.softmax(logits2.float(), dim=-1)
     diff = torch.abs(probs1 - probs2)
     mask = torch.isfinite(diff)
     tv = torch.sum(torch.where(mask, diff, torch.zeros_like(diff)),dim=-1) / 2.0
-    res = torch.log(1 / (torch.max(1 - tv, torch.tensor(1e-4).to(tv.device))))
+    res = torch.log(1 / (torch.max(1 - tv, torch.tensor(1e-8).to(tv.device))))
     # print("lrb shapes:", diff.shape, mask.shape, diff[mask].shape, tv.shape, res.shape)
     return res
 
@@ -100,6 +113,11 @@ def load_model(path, tokenizer, is_logits=False, name="model"):
         ).half()
         model.resize_token_embeddings(len(tokenizer))
     else:
+        if path == "default":
+            print(f"Using default logits for {name}.")
+            logits = torch.zeros((len(tokenizer),), dtype=torch.float16).to("cuda")
+            print(f"Default logits shape: {logits.shape}")
+            return {'train': [logits], 'validation': [logits]}
         path = Path(path)
         assert(path.is_dir())
         print(f"Loading {name} logits from directory: {path}")
@@ -178,6 +196,8 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         dict: Statistics computed across all elements
     """
 
+    logits1_orig = logits1
+    logits2_orig = logits2
     logits1 = normalize_logits(logits1, relative)
     logits2 = normalize_logits(logits2, relative)
     if balance_logits is not None:
@@ -210,6 +230,17 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     if logits_ste_estimate is not None:
         t_value = (diff / logits_ste_estimate).float()
     
+    p1 = torch.softmax(logits1, dim=-1)
+    p2 = torch.softmax(logits2, dim=-1)
+    rl1 = rlogits(logits1)
+    rl2 = rlogits(logits2)
+
+    top1_acc_rel = (torch.argmax(torch.min(rl1, rl2), dim=-1) == labels)
+    top5_acc_rel = (torch.topk(torch.min(rl1, rl2), k=5, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
+    top10_acc_rel = (torch.topk(torch.min(rl1, rl2), k=10, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
+    top1_acc_raw = (torch.argmax(torch.min(p1, p2), dim=-1) == labels)
+    top5_acc_raw = (torch.topk(torch.min(p1, p2), k=5, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
+    top10_acc_raw = (torch.topk(torch.min(p1, p2), k=10, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
     # Convert to float32 for quantile operations (quantile doesn't support float16)
     diff = diff.float()
 
@@ -228,6 +259,10 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         stats['t_value_99%'] = torch.quantile(t_value, 0.99, dim=-1).cpu().numpy().flatten()
         stats['t_value_99.9%'] = torch.quantile(t_value, 0.999, dim=-1).cpu().numpy().flatten()
     if balance_logits is not None:
+        z0_z1_div_rel = z_div(logits2_orig, logits1_orig, balance_logits, True).cpu().numpy().flatten()
+        z0_z1_div_raw = z_div(logits2_orig, logits1_orig, balance_logits, False).cpu().numpy().flatten()
+        stats['log(Z0/Z1)_rel'] = z0_z1_div_rel
+        stats['log(Z0/Z1)_raw'] = z0_z1_div_raw
         stats['alpha_mean'] = torch.mean(alpha, dim=-1).cpu().numpy().flatten()
         stats['alpha_max'] = torch.max(alpha, dim=-1).values.cpu().numpy().flatten()
         stats['alpha0_max'] = torch.max(alpha0, dim=-1).values.cpu().numpy().flatten()
@@ -240,6 +275,12 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy().flatten()
     stats['min'] = torch.min(diff, dim=-1).values.cpu().numpy().flatten()
     stats['median'] = torch.median(diff, dim=-1).values.cpu().numpy().flatten()
+    stats['top1_acc_rel'] = top1_acc_rel.float().cpu().numpy().flatten()
+    stats['top5_acc_rel'] = top5_acc_rel.float().cpu().numpy().flatten()
+    stats['top10_acc_rel'] = top10_acc_rel.float().cpu().numpy().flatten()
+    stats['top1_acc_raw'] = top1_acc_raw.float().cpu().numpy().flatten()
+    stats['top5_acc_raw'] = top5_acc_raw.float().cpu().numpy().flatten()
+    stats['top10_acc_raw'] = top10_acc_raw.float().cpu().numpy().flatten()
     # stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy().flatten()
     # stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy().flatten()
     # stats['90th_percentile'] = torch.quantile(diff, 0.90, dim=-1).cpu().numpy().flatten()
@@ -256,6 +297,11 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats['amount_greater_than_3'] = (diff > 3).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_5'] = (diff > 5).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_10'] = (diff > 10).float().mean(dim=-1).cpu().numpy().flatten()
+
+    for k_log in range(14):
+        k_exp = int((2 ** k_log))
+        B_all = -torch.kthvalue(-torch.abs(diff), k_exp+1, dim=-1).values.flatten()
+        stats[f"B_{k_log}"] = B_all.cpu().numpy().flatten()
 
     # thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
     # for t in thresholds:
@@ -419,11 +465,41 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
         assert(not (eval_res is None and logits is None))
         if eval_res is not None:
             eval_res.to_csv(file_name)
-            main_res = eval_res[['LogRelBound', 'LogRawBound', 'MAE', 'loss', 'loss_difference', 'loss_difference_base', 
-                                 'amount_equal_0', 'amount_greater_than_01', 'amount_greater_than_1']].describe(percentiles=[0.999])
+            main_res = eval_res[['LogRelBound', 'LogRawBound', 'MAE', 'max', 'loss', 'loss_difference', 'loss_difference_base', 
+                                 'top1_acc_rel', 'top1_acc_raw', 'amount_equal_0', 'amount_greater_than_01', 'amount_greater_than_1']].describe(percentiles=[0.999])
             main_res.to_csv(os.path.join(eval_dir, f"LC_{name}_summary.csv"))
             pd.set_option('display.max_columns', None)
             print(eval_res.describe(percentiles=[0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 0.9999]))
+            k2B = {}
+            for c in [50, 75, 90, 95, 99, 99.9]:
+                for k_log in range(14):
+                    B_all = torch.tensor(eval_res[f"B_{k_log}"])
+                    B = torch.kthvalue(B_all, int(c / 100.0 * B_all.size(-1)), dim=-1).values.item()
+                    if c not in k2B:
+                        k2B[c] = {}
+                    k2B[c][k_log] = B
+            # save k2B to json without pd
+            
+            with open(os.path.join(eval_dir, f"LC_{name}_k2B.json"), 'w') as f:
+                json.dump(k2B, f)
+            print("k2B saved to json.")
+            
+            # plot k2B curves
+            
+            plt.figure()
+            for c in k2B.keys():
+                ks = sorted(k2B[c].keys())
+                Bs = [k2B[c][k_log] for k_log in ks]
+                plt.plot(ks, Bs, label=f"C = {c}%")
+            plt.xlabel("log2(k)")
+            plt.ylabel("B value")
+            plt.title(f"B vs log2(k) for the {name} set")
+            plt.legend()
+            plt.grid()
+            plt.savefig(os.path.join(eval_dir, f"LC_{name}_k2B_curves.png"))
+            plt.close()
+            print("k2B curves plot saved.")
+
             plot_histogram(
                 eval_res,
                 ['LogRawBound', 'LogRelBound'],

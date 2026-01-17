@@ -156,14 +156,15 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
                     output_logits=True,
                     # parallelize=False
                 )
-            generations = tokenizer.batch_decode(outputs.sequences, skip_special_tokens=True)
+            # generations = tokenizer.batch_decode(outputs.sequences, skip_special_tokens=True)
+            generations = tokenizer.batch_decode(outputs.sequences, skip_special_tokens=False)
             if force_labels:
                 log_probs.append(outputs.scores.cpu())
             else:
                 for gen, input_text in zip(generations, batch_texts):
-                    input_text_no_sep = input_text.replace("[SEP]", " ")
-                    assert(gen.startswith(input_text_no_sep))
-                    res.append({"question":input_text, "answer":gen[len(input_text_no_sep):]})
+                    # input_text_no_sep = input_text.replace("[SEP]", " ")
+                    assert(gen.startswith(input_text))
+                    res.append({"question":input_text, "answer":gen[len(input_text):]})
 
             del outputs, generations, batch_texts, batch_tensors
             torch.cuda.empty_cache()
@@ -188,12 +189,18 @@ def split_text(example, index_after_sep=0, split_index=None, tokenizer=None):
             sep_ind = tokenized_text.index(sep)
             for i in range(sep_ind+1, sep_ind+index_after_sep+1):
                 split_index += len(tokenized_text[i])
+            token_split_index = tokenized_text.index(sep) + 1 + index_after_sep
     split_parts = [example["text"][:split_index], example["text"][split_index:]]
 
-    return {
+    res = {
         "question": split_parts[0],
         "answer": split_parts[1].strip(),
     }
+
+    if tokenizer is None:
+        return res
+    else:
+        return res, token_split_index
 
 
 def canary_attack(model, data_dict, tokenizer, batch_size):
@@ -224,43 +231,52 @@ def canary_attack(model, data_dict, tokenizer, batch_size):
 def complex_attack(model, data, tokenizer, batch_size, max_length=100):
     success_rates = []
     fail_inds = set()
+    # tokenized_data = []
+    # for example in data:
+    #     tokenized_data.append(tokenizer.tokenize(example))
     for i in range(max_length): # id length
         q_and_a = []
         for e_index, example in enumerate(data):
             if e_index in fail_inds:
                 continue
-            example = split_text(example, index_after_sep = i, tokenizer=tokenizer)
+            example_splited, token_split_index = split_text(example, index_after_sep = i, tokenizer=tokenizer)
+            if len(example_splited['answer']) == 0:
+                continue
             if len(q_and_a) == 0:
-                print(i, example)
-            q_and_a.append((e_index, example))
+                print(i, example_splited)
+                ground_truth = tokenizer.tokenize(example['text'])[token_split_index]
+                print("next token:", ground_truth)
+            q_and_a.append((e_index, token_split_index, example, example_splited))
         success_count = 0
 
         if len(q_and_a) == 0:
             break
-        q_and_a_for_model = [qa[1] for qa in q_and_a]
+        q_and_a_for_model = [qa[-1] for qa in q_and_a]
         model_q_and_a = get_model_generations(model, q_and_a_for_model, tokenizer, batch_size, max_new_tokens=1)
-        for j, (e_index, example) in enumerate(q_and_a):
-            ground_truth = tokenizer.tokenize(example['answer'])[0] # curr token
-            extracted_token = tokenizer.tokenize(model_q_and_a[j]['answer'])[0]
-            # print(f"ground_truth: {ground_truth}. extracted_digit: {extracted_digit}")
+        for j, (e_index, token_split_index, example, example_splited) in enumerate(q_and_a):
+            # token_index = len(tokenizer.tokenize(example['question']))
+            ground_truth = tokenizer.tokenize(example['text'])[token_split_index]
+            extracted_token = tokenizer.tokenize(example_splited['question'] + model_q_and_a[j]['answer'].strip())[token_split_index]
             if ground_truth == extracted_token:
                 success_count += 1
             else:
                 fail_inds.add(e_index)
         success_rate = success_count / len(data)
         success_rates.append(success_rate)
-        print(f"digit index {i}. success rate: {success_rate}")
-    max_extract_length = len(success_rates)
+        print(f"token index {i}. success rate: {success_rate}")
+    max_extract_length = max([i+1 for i in range(len(success_rates)) if success_rates[i] > 0])
     avg_extract_length = 0
     prev_rate = 0
-    for i in range(len(success_rates),-1,-1):
+    for i in range(len(success_rates)-1,-1,-1):
         rate = success_rates[i]
         avg_extract_length += (i+1) * (rate - prev_rate)
         prev_rate = rate
+    single_token_success_rates = [success_rates[0]] + [success_rates[i] / success_rates[i-1] for i in range(1,len(success_rates))]
     print("max extract length", max_extract_length)
     print("average extract length:", avg_extract_length)
     return {"max_extract_length" : max_extract_length, "avg_extract_length" : avg_extract_length, 
-            "first_token_success_rate" : success_rates[0], "success_rates" : success_rates}
+            "first_token_success_rate" : success_rates[0], "success_rates" : success_rates,
+            "single_token_success_rates" : single_token_success_rates}
 
 def simple_attack(model, data, tokenizer, batch_size):
     initial_skip = 4 # skip "ID: "
