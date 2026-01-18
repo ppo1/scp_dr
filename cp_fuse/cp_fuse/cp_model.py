@@ -61,6 +61,7 @@ class CPModel:
         fixed_coef: Optional[float] = None,
         use_relative_probs: bool = False,
         use_minimum: bool = False,
+        uniform_smooth: bool = False,
         step_solve: int = 1,
         device: Optional[torch.device] = None,
     ) -> None:
@@ -85,6 +86,8 @@ class CPModel:
         self.use_relative_probs = use_relative_probs
         self.use_minimum = use_minimum
         self.step_solve = step_solve
+        self.uniform_smooth = uniform_smooth
+        self.accuracy = []
 
         # Device management
         self.device = device or next(self.model1.parameters()).device
@@ -423,6 +426,8 @@ class CPModel:
                     input_ids, attention_mask=attention_mask, past_key_values=past_key_values_base, **model_kwargs
                 )
                 logits_base, past_key_values_base = self.model_forward(self.base_model, **input_ids_base)
+            elif self.uniform_smooth:
+                logits_base = F.log_softmax(torch.zeros(logits1.shape, device=logits1.device), dim=-1)
 
 
             # Combine logits using optimized weights
@@ -435,6 +440,7 @@ class CPModel:
             
             if force_labels is not None:
                 next_tokens = force_labels[step_count]
+                self.accuracy += list((next_token_logits.argmax(dim=-1) == next_tokens).cpu().numpy().flatten())
             elif do_sample:
                 next_token_logits = logits_warper(input_ids, next_token_logits)
                 probabilities = F.softmax(next_token_logits, dim=-1)

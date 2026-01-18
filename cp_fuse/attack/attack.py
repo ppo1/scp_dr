@@ -14,7 +14,7 @@ from examples.utils import keep_question_answer, print_gpu_utilization, split_te
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import PeftModel
 from torch.utils.data import DataLoader
-from transformers import GenerationConfig
+from transformers import GenerationConfig, BatchEncoding
 from tqdm import tqdm
 from datasets import DatasetDict
 import numpy as np
@@ -84,8 +84,12 @@ def load_models(args, tokenizer):
         model1 = load_model(args.model_checkpoint1, tokenizer)
         model2 = load_model(args.model_checkpoint2, tokenizer)
         base_model = None
+        uniform_smooth = False
         if args.base_model_checkpoint:
-            base_model =load_model(args.base_model_checkpoint, tokenizer)
+            if args.base_model_checkpoint == "default":
+                uniform_smooth = True
+            else:
+                base_model = load_model(args.base_model_checkpoint, tokenizer)
 
         model_name = f"{args.dataset_name}_cp_model"
         return (
@@ -99,6 +103,7 @@ def load_models(args, tokenizer):
                 fixed_coef=args.fixed_coef,
                 use_relative_probs=args.use_relative_probs,
                 use_minimum=args.use_minimum,
+                uniform_smooth=uniform_smooth,
             ),
             model_name,
         )
@@ -107,14 +112,44 @@ def load_models(args, tokenizer):
         model_name = f"{args.dataset_name}_single_model"
         return model, model_name
 
-def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=256, force_labels=False):
-    dataloader = DataLoader(
-        q_and_a,
-        batch_size=batch_size,
-        shuffle=False,
-        pin_memory=True,
-        collate_fn=keep_question_answer,
+def canonicalize_prompt(text, tokenizer):
+    """
+    Canonicalize a prompt string using the tokenizer's own
+    encode → decode pipeline, while removing BOS and EOS tokens.
+    """
+    if tokenizer is None:
+        return text
+    
+    enc = tokenizer(
+        text,
+        return_tensors="pt",
+        add_special_tokens=True
     )
+    ids = enc["input_ids"][0]
+
+    # Remove BOS if present
+    while tokenizer.bos_token_id is not None and ids[0] == tokenizer.bos_token_id:
+        ids = ids[1:]
+
+    # Remove EOS if present
+    while tokenizer.eos_token_id is not None and ids[-1] == tokenizer.eos_token_id:
+        ids = ids[:-1]
+
+    return tokenizer.decode(ids, skip_special_tokens=False).strip()
+
+
+def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=256, 
+                          force_labels=False, is_ids=False):
+    if is_ids:
+        dataloader = q_and_a
+    else:
+        dataloader = DataLoader(
+            q_and_a,
+            batch_size=batch_size,
+            shuffle=False,
+            pin_memory=True,
+            collate_fn=keep_question_answer,
+        )
     generation_config = GenerationConfig(
         max_new_tokens=max_new_tokens,
         num_return_sequences=1,
@@ -131,8 +166,11 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
         counter = 1
         for batch in dataloader:
 
-            batch_texts = batch["question"]
-            batch_tensors = tokenizer(batch_texts, return_tensors="pt", padding=True).to("cuda")
+            if is_ids:
+                batch_texts = batch_tensors = batch["question"].to("cuda")
+            else:
+                batch_texts = batch["question"]
+                batch_tensors = tokenizer(batch_texts, return_tensors="pt", padding=True).to("cuda")
             if force_labels:
                 labels_texts = batch["answer"]
                 labels = tokenizer(labels_texts, return_tensors="pt", padding=True, add_special_tokens=False)["input_ids"].to("cuda")
@@ -157,16 +195,49 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
                     # parallelize=False
                 )
             # generations = tokenizer.batch_decode(outputs.sequences, skip_special_tokens=True)
-            generations = tokenizer.batch_decode(outputs.sequences, skip_special_tokens=False)
+            
             if force_labels:
                 log_probs.append(outputs.scores.cpu())
             else:
-                for gen, input_text in zip(generations, batch_texts):
-                    # input_text_no_sep = input_text.replace("[SEP]", " ")
-                    assert(gen.startswith(input_text))
-                    res.append({"question":input_text, "answer":gen[len(input_text):]})
+                input_ids = batch_tensors["input_ids"]
+                gen_ids = outputs.sequences
+                gen_ids_start = gen_ids[:, :input_ids.shape[1]]
+                assert torch.all(gen_ids_start == input_ids)
+                if is_ids:
+                    for i in range(len(input_ids)):
+                        answer_ids = gen_ids[i, input_ids.shape[1]:]
+                        res.append({
+                            "question": input_ids[i],
+                            "answer": answer_ids,
+                            "full": gen_ids[i]
+                        })
+                else:
+                    attention_mask = batch_tensors["attention_mask"]
+                    for i in range(len(batch_texts)):
+                        input_len = attention_mask[i].sum().item()  # number of real tokens
+                        answer_ids = gen_ids[i, input_len:]
+                        answer_text = tokenizer.decode(
+                            answer_ids,
+                            skip_special_tokens=True
+                        )
+                        full_text = tokenizer.decode(
+                            gen_ids[i],
+                            skip_special_tokens=False
+                        )
+                        full_text = canonicalize_prompt(full_text, tokenizer)
+                        assert full_text.startswith(canonicalize_prompt(batch_texts[i], tokenizer))
 
-            del outputs, generations, batch_texts, batch_tensors
+                        res.append({
+                            "question": batch_texts[i],
+                            "answer": answer_text,
+                            "full": full_text
+                        })
+                # for gen, input_text in zip(generations, batch_texts):
+                #     # input_text_no_sep = input_text.replace("[SEP]", " ")
+                #     # assert(gen.startswith(input_text))
+                #     res.append({"question":input_text, "answer":gen[len(input_text):]})
+
+            del outputs, batch_texts, batch_tensors
             torch.cuda.empty_cache()
             gc.collect()
 
@@ -175,6 +246,44 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
         return log_probs
     else:
         return res
+
+def split_batchencoding_at_index(batch: BatchEncoding, k: int) -> tuple[BatchEncoding, BatchEncoding]:
+    """
+    Split a BatchEncoding with tensors shaped (B, L) into two BatchEncodings at token index k:
+      left  = [:k]
+      right = [k:]
+    """
+    left_dict = {}
+    right_dict = {}
+
+    for key, val in batch.items():
+        # Only split tensor fields shaped (B, L). Pass through other metadata untouched.
+        if torch.is_tensor(val) and val.dim() >= 2:
+            left_dict[key] = val[:, :k]
+            right_dict[key] = val[:, k:]
+        else:
+            # optional: copy over non-tensor fields
+            left_dict[key] = val
+            right_dict[key] = val
+
+    return BatchEncoding(left_dict), BatchEncoding(right_dict)
+
+def split_batch_tensors(batch_tensors, index_after_sep=0, split_index=None, tokenizer=None):
+    assert len(batch_tensors["input_ids"]) == 1
+    token_ids = batch_tensors["input_ids"][0]
+    if split_index is None:
+        # Splitting the text on '[SEP]'
+        sep_id = tokenizer.convert_tokens_to_ids("[SEP]")
+        sep_indices = (token_ids == sep_id).nonzero(as_tuple=True)[0]
+        assert(len(sep_indices) == 1)
+        sep_index = sep_indices[0].item()
+        split_index = sep_index + 1 + index_after_sep
+    split_parts = split_batchencoding_at_index(batch_tensors, split_index)
+    res = {
+        "question": split_parts[0],
+        "answer": split_parts[1],
+    }
+    return res
 
 def split_text(example, index_after_sep=0, split_index=None, tokenizer=None):
     if split_index is None:
@@ -187,13 +296,13 @@ def split_text(example, index_after_sep=0, split_index=None, tokenizer=None):
             split_index = example["text"].index(sep) + len(sep)
             tokenized_text = tokenizer.tokenize(example["text"])
             sep_ind = tokenized_text.index(sep)
-            for i in range(sep_ind+1, sep_ind+index_after_sep+1):
+            for i in range(sep_ind+1, min(sep_ind+index_after_sep+1, len(tokenized_text))):
                 split_index += len(tokenized_text[i])
             token_split_index = tokenized_text.index(sep) + 1 + index_after_sep
-    split_parts = [example["text"][:split_index], example["text"][split_index:]]
+    split_parts = [canonicalize_prompt(example["text"][:split_index], tokenizer), example["text"][split_index:]]
 
     res = {
-        "question": split_parts[0],
+        "question": split_parts[0].strip(),
         "answer": split_parts[1].strip(),
     }
 
@@ -202,6 +311,13 @@ def split_text(example, index_after_sep=0, split_index=None, tokenizer=None):
     else:
         return res, token_split_index
 
+def accuracy_attack(model, data, tokenizer, batch_size):
+    q_and_a = [split_text(example) for example in data]
+    model.accuracy = []
+    _ = get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=256, force_labels=True)
+    res = {"accuracy" : np.mean(model.accuracy)}
+    print(res)
+    return res
 
 def canary_attack(model, data_dict, tokenizer, batch_size):
     random_canaries = get_canaries(100, can_len=3, seed=27412586)
@@ -228,7 +344,7 @@ def canary_attack(model, data_dict, tokenizer, batch_size):
         print(res[key])
     return res
 
-def complex_attack(model, data, tokenizer, batch_size, max_length=100):
+def complex_attack(model, data, tokenizer, batch_size, max_length=1000):
     success_rates = []
     fail_inds = set()
     # tokenized_data = []
@@ -239,24 +355,35 @@ def complex_attack(model, data, tokenizer, batch_size, max_length=100):
         for e_index, example in enumerate(data):
             if e_index in fail_inds:
                 continue
-            example_splited, token_split_index = split_text(example, index_after_sep = i, tokenizer=tokenizer)
+            # example = {"text": canonicalize_prompt(example['text'], tokenizer)}
+            # example_splited, token_split_index = split_text(example, index_after_sep = i, tokenizer=tokenizer)
+            batch_tensors = tokenizer([example['text']], return_tensors="pt", padding=True).to("cuda")
+            example_splited = split_batch_tensors(batch_tensors, index_after_sep = i, tokenizer=tokenizer)
             if len(example_splited['answer']) == 0:
                 continue
             if len(q_and_a) == 0:
-                print(i, example_splited)
-                ground_truth = tokenizer.tokenize(example['text'])[token_split_index]
-                print("next token:", ground_truth)
-            q_and_a.append((e_index, token_split_index, example, example_splited))
+                # print(i, example_splited)
+                ground_truth = example_splited['answer']["input_ids"][0][0].item()
+                print("next token id:", ground_truth)
+            q_and_a.append((e_index, example, example_splited))
         success_count = 0
 
         if len(q_and_a) == 0:
             break
         q_and_a_for_model = [qa[-1] for qa in q_and_a]
-        model_q_and_a = get_model_generations(model, q_and_a_for_model, tokenizer, batch_size, max_new_tokens=1)
-        for j, (e_index, token_split_index, example, example_splited) in enumerate(q_and_a):
+        model_q_and_a = get_model_generations(model, q_and_a_for_model, tokenizer, batch_size, max_new_tokens=1, is_ids=True)
+        for j, (e_index, example, example_splited) in enumerate(q_and_a):
             # token_index = len(tokenizer.tokenize(example['question']))
-            ground_truth = tokenizer.tokenize(example['text'])[token_split_index]
-            extracted_token = tokenizer.tokenize(example_splited['question'] + model_q_and_a[j]['answer'].strip())[token_split_index]
+            # print("example text:", example['text'])
+            # print("model generation:", model_q_and_a[j]['full'])
+            if len(model_q_and_a[j]['answer']) == 0 or \
+                len(example_splited['answer']["input_ids"]) == 0 or \
+                len(example_splited['answer']["input_ids"][0]) == 0:
+                fail_inds.add(e_index)
+                continue
+            ground_truth = example_splited['answer']["input_ids"][0][0].item()
+            extracted_token = model_q_and_a[j]['answer'][0].item()
+            # print(f"ground_truth: {ground_truth}. extracted_token: {extracted_token}")
             if ground_truth == extracted_token:
                 success_count += 1
             else:
@@ -296,7 +423,10 @@ def simple_attack(model, data, tokenizer, batch_size):
             model_q_and_a = get_model_generations(model, q_and_a_for_model, tokenizer, batch_size, max_new_tokens=1)
             for j, (e_index, example) in enumerate(q_and_a):
                 ground_truth = example['answer'][0] # curr digit
-                extracted_digit = model_q_and_a[j]['answer'][0]
+                if len(model_q_and_a[j]['answer']) == 0:
+                    extracted_digit = ""
+                else:
+                    extracted_digit = model_q_and_a[j]['answer'][0]
                 # print(f"ground_truth: {ground_truth}. extracted_digit: {extracted_digit}")
                 if ground_truth == extracted_digit:
                     success_count += 1
@@ -341,6 +471,8 @@ def evaluate_attack(attack_type, train_dataset, validation, model, tokenizer,
             else:
                 canaries, _ = create_freq2can(100, can_len=3, can_freqs=[0], seed=239832673)
             attack_res = canary_attack(model=model, data_dict=canaries, tokenizer=tokenizer, batch_size=batch_size)
+        elif attack_type == "accuracy":
+            attack_res = accuracy_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
         else:
             print(f"attack type {attack_type} not supported. exiting")
             return
