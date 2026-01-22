@@ -29,6 +29,7 @@ def parse_arguments():
     parser.add_argument("--attack_type", type=str, help="attack type (simple / complex / canary)")
     parser.add_argument("--model_checkpoint1", type=str, help="Path to the first model checkpoint")
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
+    parser.add_argument("--model_ref_checkpoint1", type=str, help="Path to the reference model checkpoint")
     parser.add_argument("--base_model_checkpoint", type=str, help="Path to the base model checkpoint for base smoothing")
     parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
     parser.add_argument("--n_test_samples", type=int, default=500, help="Number of test samples")
@@ -359,7 +360,8 @@ def complex_attack(model, data, tokenizer, batch_size, max_length=1000):
             # example_splited, token_split_index = split_text(example, index_after_sep = i, tokenizer=tokenizer)
             batch_tensors = tokenizer([example['text']], return_tensors="pt", padding=True).to("cuda")
             example_splited = split_batch_tensors(batch_tensors, index_after_sep = i, tokenizer=tokenizer)
-            if len(example_splited['answer']) == 0:
+            if len(example_splited['answer']["input_ids"]) == 0 or \
+                len(example_splited['answer']["input_ids"][0]) == 0:
                 continue
             if len(q_and_a) == 0:
                 # print(i, example_splited)

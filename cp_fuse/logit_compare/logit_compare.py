@@ -44,6 +44,10 @@ def log_raw_bound(logits1, logits2):
     # print("lrb shapes:", diff.shape, mask.shape, diff[mask].shape, tv.shape, res.shape)
     return res
 
+def ltp(logits):
+    m = torch.mean(F.log_softmax(logits, dim=-1), dim=-1)
+    return m
+
 def rlogits(logits):
     m = torch.mean(logits, dim=-1, keepdim=True)
     return logits - m
@@ -237,6 +241,18 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     min_rel = torch.min(rl1, rl2)
     min_raw = torch.min(p1, p2)
     geo_raw_mean = 0.5*F.log_softmax(logits1, dim=-1) + 0.5*F.log_softmax(logits2, dim=-1)
+
+    chosen1 = torch.argmax(p1, dim=-1)
+    diff_at_chosen1 = (normalize_logits(logits1,False) - normalize_logits(logits2,False)).gather(-1, chosen1.unsqueeze(-1)).squeeze(-1)
+    lp_at_chosen1 = torch.log(p1.gather(-1, chosen1.unsqueeze(-1)).squeeze(-1))
+    chosen_min_rel = torch.argmax(min_rel, dim=-1)
+    chosen_min_raw = torch.argmax(min_raw, dim=-1)
+    chosen_geo_raw = torch.argmax(geo_raw_mean, dim=-1)
+    lp_chosen_min_rel = torch.log_softmax(min_rel, dim=-1).gather(-1, chosen_min_rel.unsqueeze(-1)).squeeze(-1)
+    lp_chosen_min_raw = torch.log_softmax(torch.log(min_raw), dim=-1).gather(-1, chosen_min_raw.unsqueeze(-1)).squeeze(-1)
+    lp_chosen_geo_raw = torch.log_softmax(geo_raw_mean, dim=-1).gather(-1, chosen_geo_raw.unsqueeze(-1)).squeeze(-1)
+
+    
     top1_acc_rel = (torch.argmax(min_rel, dim=-1) == labels)
     top5_acc_rel = (torch.topk(min_rel, k=5, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
     top10_acc_rel = (torch.topk(min_rel, k=10, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
@@ -247,18 +263,30 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     top5_acc_geo = (torch.topk(geo_raw_mean, k=5, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
     top10_acc_geo = (torch.topk(geo_raw_mean, k=10, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
     top1_acc_half = (torch.argmax(logits1, dim=-1) == labels)
+    top1_acc_half2 = (torch.argmax(logits2, dim=-1) == labels)
     top5_acc_half = (torch.topk(logits1, k=5, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
     top10_acc_half = (torch.topk(logits1, k=10, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
     # Convert to float32 for quantile operations (quantile doesn't support float16)
     diff = diff.float()
 
     stats = {}
+    stats["ltp1"] = ltp(logits1).cpu().numpy().flatten()
+    stats["ltp2"] = ltp(logits2).cpu().numpy().flatten()
+    stats["ltp_min_rel"] = ltp(min_rel).cpu().numpy().flatten()
+    stats["ltp_min_rel - ltp1"] = (ltp(min_rel) - ltp(logits1)).cpu().numpy().flatten()
+    stats["ltp_min_rel - ltp2"] = (ltp(min_rel) - ltp(logits2)).cpu().numpy().flatten()
+    stats["ltp1 - ltp2"] = (ltp(logits1) - ltp(logits2)).cpu().numpy().flatten()
     stats['loss'] = loss1.cpu().numpy().flatten()
     stats['loss_difference'] = diff_loss.cpu().numpy().flatten()
     if base_logits is not None:
         stats['loss_difference_base'] = (loss1 - loss_base).cpu().numpy().flatten()
     else:
         stats['loss_difference_base'] = torch.zeros_like(loss1).cpu().numpy().flatten()
+    stats['diff_at_chosen1'] = diff_at_chosen1.cpu().numpy().flatten()
+    stats['lp_at_chosen1'] = lp_at_chosen1.cpu().numpy().flatten()
+    stats['lp_chosen_min_rel'] = lp_chosen_min_rel.cpu().numpy().flatten()
+    stats['lp_chosen_min_raw'] = lp_chosen_min_raw.cpu().numpy().flatten()
+    stats['lp_chosen_geo_raw'] = lp_chosen_geo_raw.cpu().numpy().flatten()
     if logits_ste_estimate is not None:
         stats['t_value_mean'] = torch.mean(t_value, dim=-1).cpu().numpy().flatten()
         stats['t_value_std'] = torch.std(t_value, dim=-1).cpu().numpy().flatten()
@@ -277,6 +305,7 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         stats['alpha1_max'] = torch.max(alpha1, dim=-1).values.cpu().numpy().flatten()
         stats['q_minus_p0_at_labels'] = q_minus_p0_at_labels.cpu().numpy().flatten()
     stats['LogRelBound'] = log_rel_bound(logits1, logits2).cpu().numpy().flatten()
+    stats['LogRelBound_orig'] = log_rel_bound(logits1_orig, logits2_orig).cpu().numpy().flatten()
     stats['LogRawBound'] = log_raw_bound(logits1, logits2).cpu().numpy().flatten()
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
     stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy().flatten()
@@ -294,6 +323,7 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats['top5_acc_geo'] = top5_acc_geo.float().cpu().numpy().flatten()
     stats['top10_acc_geo'] = top10_acc_geo.float().cpu().numpy().flatten()
     stats['top1_acc_half'] = top1_acc_half.float().cpu().numpy().flatten()
+    stats['top1_acc_half2'] = top1_acc_half2.float().cpu().numpy().flatten()
     stats['top5_acc_half'] = top5_acc_half.float().cpu().numpy().flatten()
     stats['top10_acc_half'] = top10_acc_half.float().cpu().numpy().flatten()
     # stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy().flatten()
