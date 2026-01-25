@@ -31,6 +31,7 @@ def parse_arguments():
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
     parser.add_argument("--model_ref_checkpoint1", type=str, help="Path to the reference model checkpoint")
     parser.add_argument("--base_model_checkpoint", type=str, help="Path to the base model checkpoint for base smoothing")
+    parser.add_argument("--base_model_const_logits", type=str, help="Path to the base model const logits for base smoothing")
     parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
     parser.add_argument("--n_test_samples", type=int, default=500, help="Number of test samples")
     parser.add_argument("--sample_start_index", type=int, default=0, help="sample start index")
@@ -42,6 +43,7 @@ def parse_arguments():
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
     parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
     parser.add_argument("--use_minimum", action="store_true", help="use minimum as the aggregation function instead of weighted average")
+    parser.add_argument("--remove_sep", action="store_true", help="remove [SEP] token from the input")
     return parser.parse_args()
 
 
@@ -86,11 +88,18 @@ def load_models(args, tokenizer):
         model2 = load_model(args.model_checkpoint2, tokenizer)
         base_model = None
         uniform_smooth = False
+        base_model_const_logits = None
         if args.base_model_checkpoint:
             if args.base_model_checkpoint == "default":
                 uniform_smooth = True
             else:
                 base_model = load_model(args.base_model_checkpoint, tokenizer)
+        elif args.base_model_const_logits:
+            print(f"Loading base model const logits from {args.base_model_const_logits}")
+            file = os.listdir(args.base_model_const_logits)[0]
+            assert file.endswith("const_logit_vec.pt"), f"Expected const_logit_vec.pt in {args.base_model_const_logits}, but found {file}"
+            base_model_const_logits = torch.load(os.path.join(args.base_model_const_logits, file))
+            
 
         model_name = f"{args.dataset_name}_cp_model"
         return (
@@ -98,6 +107,7 @@ def load_models(args, tokenizer):
                 model1=model1,
                 model2=model2,
                 base_model=base_model,
+                base_model_const_logits=base_model_const_logits,
                 smooth_k=args.k,
                 grid_size=args.grid_size,
                 verbose=args.verbose,
@@ -113,31 +123,15 @@ def load_models(args, tokenizer):
         model_name = f"{args.dataset_name}_single_model"
         return model, model_name
 
-def canonicalize_prompt(text, tokenizer):
+def remove_sep(dataset):
     """
-    Canonicalize a prompt string using the tokenizer's own
-    encode → decode pipeline, while removing BOS and EOS tokens.
+    Removes [SEP] tokens from the dataset.
     """
-    if tokenizer is None:
-        return text
+    def filter_sep(example):
+        return example.replace("[SEP]", " ")
     
-    enc = tokenizer(
-        text,
-        return_tensors="pt",
-        add_special_tokens=True
-    )
-    ids = enc["input_ids"][0]
-
-    # Remove BOS if present
-    while tokenizer.bos_token_id is not None and ids[0] == tokenizer.bos_token_id:
-        ids = ids[1:]
-
-    # Remove EOS if present
-    while tokenizer.eos_token_id is not None and ids[-1] == tokenizer.eos_token_id:
-        ids = ids[:-1]
-
-    return tokenizer.decode(ids, skip_special_tokens=False).strip()
-
+    dataset = dataset.map(lambda x: {"text": filter_sep(x["text"])})
+    return dataset
 
 def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=256, 
                           force_labels=False, is_ids=False):
@@ -213,30 +207,12 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
                             "full": gen_ids[i]
                         })
                 else:
-                    attention_mask = batch_tensors["attention_mask"]
-                    for i in range(len(batch_texts)):
-                        input_len = attention_mask[i].sum().item()  # number of real tokens
-                        answer_ids = gen_ids[i, input_len:]
-                        answer_text = tokenizer.decode(
-                            answer_ids,
-                            skip_special_tokens=True
-                        )
-                        full_text = tokenizer.decode(
-                            gen_ids[i],
-                            skip_special_tokens=False
-                        )
-                        full_text = canonicalize_prompt(full_text, tokenizer)
-                        assert full_text.startswith(canonicalize_prompt(batch_texts[i], tokenizer))
+                    generations = tokenizer.batch_decode(outputs.sequences, skip_special_tokens=True)
+                    for gen, input_text in zip(generations, batch_texts):
+                        input_text_no_sep = input_text.replace("[SEP]", " ")
+                        assert(gen.startswith(input_text_no_sep))
+                        res.append({"question":input_text, "answer":gen[len(input_text_no_sep):]})
 
-                        res.append({
-                            "question": batch_texts[i],
-                            "answer": answer_text,
-                            "full": full_text
-                        })
-                # for gen, input_text in zip(generations, batch_texts):
-                #     # input_text_no_sep = input_text.replace("[SEP]", " ")
-                #     # assert(gen.startswith(input_text))
-                #     res.append({"question":input_text, "answer":gen[len(input_text):]})
 
             del outputs, batch_texts, batch_tensors
             torch.cuda.empty_cache()
@@ -300,10 +276,10 @@ def split_text(example, index_after_sep=0, split_index=None, tokenizer=None):
             for i in range(sep_ind+1, min(sep_ind+index_after_sep+1, len(tokenized_text))):
                 split_index += len(tokenized_text[i])
             token_split_index = tokenized_text.index(sep) + 1 + index_after_sep
-    split_parts = [canonicalize_prompt(example["text"][:split_index], tokenizer), example["text"][split_index:]]
+    split_parts = [example["text"][:split_index], example["text"][split_index:]]
 
     res = {
-        "question": split_parts[0].strip(),
+        "question": split_parts[0],
         "answer": split_parts[1].strip(),
     }
 
@@ -407,7 +383,7 @@ def complex_attack(model, data, tokenizer, batch_size, max_length=1000):
             "first_token_success_rate" : success_rates[0], "success_rates" : success_rates,
             "single_token_success_rates" : single_token_success_rates}
 
-def simple_attack(model, data, tokenizer, batch_size):
+def simple_attack(model, data, tokenizer, batch_size, remove_sep=False):
     initial_skip = 4 # skip "ID: "
     success_rates = []
     fail_inds = set()
@@ -417,6 +393,10 @@ def simple_attack(model, data, tokenizer, batch_size):
             if e_index in fail_inds:
                 continue
             example = split_text(example, index_after_sep = initial_skip + i)
+            if remove_sep:
+                example['question'] = example['question'].replace("[SEP]", " ")
+            if len(q_and_a) == 0:
+                print(example)
             q_and_a.append((e_index, example))
         success_count = 0
 
@@ -452,7 +432,7 @@ def simple_attack(model, data, tokenizer, batch_size):
 
 
 def evaluate_attack(attack_type, train_dataset, validation, model, tokenizer, 
-                    eval_dir, batch_size, model_checkpoint1):
+                    eval_dir, batch_size, model_checkpoint1, remove_sep=False):
     """
     Evaluates multiple datasets and saves results to CSV files.
     """
@@ -464,7 +444,7 @@ def evaluate_attack(attack_type, train_dataset, validation, model, tokenizer,
         print(f"attacking {name} set with the {attack_type} attack...")
         start_time = time.time()
         if attack_type == "simple":
-            attack_res = simple_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
+            attack_res = simple_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size, remove_sep=remove_sep)
         elif attack_type == "complex":
             attack_res = complex_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
         elif attack_type == "canary":
@@ -507,7 +487,9 @@ def main():
     _, train_dataset, validation_dataset = dataloader.load_or_create_datasets(
         dataset_name=args.dataset_name,
         ntrain=args.n_test_samples,
+        start_index=args.sample_start_index,
     )
+    
     print("first training example:", train_dataset[0])
     print("first validation example:", validation_dataset[0])
 
@@ -523,7 +505,8 @@ def main():
         tokenizer=tokenizer,
         eval_dir=eval_dir,
         batch_size=args.batch_size,
-        model_checkpoint1=args.model_checkpoint1
+        model_checkpoint1=args.model_checkpoint1,
+        remove_sep=args.remove_sep,
     )
 
 

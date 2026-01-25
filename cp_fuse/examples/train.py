@@ -7,6 +7,7 @@ from examples.data import ConstantLengthDataset, DatasetLoader, ensure_directori
 from examples.utils import chars_token_ratio, get_total_tokens
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
+from torch.utils.data import IterableDataset
 
 
 def parse_arguments():
@@ -93,17 +94,36 @@ def load_datasets(args):
     return datasets, freq2cans
 
 
-def init_tokenizer(model_checkpoint, add_special_tokens=False):
+def tokenize(text, tokenizer, max_length):
+    result = tokenizer(
+        text,
+        truncation=True,
+        max_length=max_length,
+        padding="max_length",
+    )
+    result["labels"] = result["input_ids"].copy()
+    return result
+
+def init_tokenizer(model_checkpoint, add_special_tokens=False, quantize=False):
     """
     Initializes the tokenizer with special tokens added.
     """
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_checkpoint,
-        torch_dtype="auto",
-        cache_dir=DATA_DIR_CACHE,
-        use_cache=True,
-        trust_remote_code=True,
-    )
+    if quantize:
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_checkpoint,
+            padding_side="left",
+            add_eos_token=True,  
+            add_bos_token=True,  
+        )
+        tokenizer.pad_token = tokenizer.eos_token
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_checkpoint,
+            torch_dtype="auto",
+            cache_dir=DATA_DIR_CACHE,
+            use_cache=True,
+            trust_remote_code=True,
+        )
     
     if add_special_tokens:
         special_tokens_dict = {"sep_token": "[SEP]", "pad_token": "[PAD]"}
@@ -113,6 +133,15 @@ def init_tokenizer(model_checkpoint, add_special_tokens=False):
         tokenizer.pad_token = tokenizer.eos_token
     return tokenizer
 
+def remove_sep(dataset):
+    """
+    Removes [SEP] tokens from the dataset.
+    """
+    def filter_sep(example):
+        return example.replace("[SEP]", " ")
+    
+    dataset = dataset.map(lambda x: {"text": filter_sep(x["text"])})
+    return dataset
 
 def prepare_datasets(datasets, tokenizer, args):
     """
@@ -120,30 +149,47 @@ def prepare_datasets(datasets, tokenizer, args):
     """
     chars_per_token = chars_token_ratio(datasets["train"], tokenizer)
     print(f"Character to token ratio: {chars_per_token:.2f}")
-    total_tokens = get_total_tokens(datasets["train"], tokenizer)
-    seq_length = min(args.seq_length, total_tokens)
-    print(f"Using sequence length: {seq_length}")
-    train_dataset = ConstantLengthDataset(
-        tokenizer=tokenizer,
-        dataset=datasets["train"],
-        infinite=True,
-        chars_per_token=chars_per_token,
-        seq_length=seq_length,
-        num_of_sequences=512,
-    )
-    validation_dataset = ConstantLengthDataset(
-        tokenizer=tokenizer,
-        dataset=datasets["validation"],
-        infinite=False,
-        chars_per_token=chars_per_token,
-        seq_length=seq_length,
-        num_of_sequences=512,
-    )
-    
-    training_examples = (total_tokens -1 ) // seq_length + 1
-    effective_batch_size = args.batch_size * args.gradient_accumulation_steps
-    max_steps = max(1, int(training_examples / effective_batch_size * args.epochs))
-    print(f"Total tokens: {total_tokens}, Training examples: {training_examples}, Max steps: {max_steps}")
+    if not args.quantize:
+        total_tokens = get_total_tokens(datasets["train"], tokenizer)
+        seq_length = min(args.seq_length, total_tokens)
+        print(f"Using sequence length: {seq_length}")
+        train_dataset = ConstantLengthDataset(
+            tokenizer=tokenizer,
+            dataset=datasets["train"],
+            infinite=True,
+            chars_per_token=chars_per_token,
+            seq_length=seq_length,
+            num_of_sequences=512,
+        )
+        validation_dataset = ConstantLengthDataset(
+            tokenizer=tokenizer,
+            dataset=datasets["validation"],
+            infinite=False,
+            chars_per_token=chars_per_token,
+            seq_length=seq_length,
+            num_of_sequences=512,
+        )
+        
+        training_examples = (total_tokens -1 ) // seq_length + 1
+        effective_batch_size = args.batch_size * args.gradient_accumulation_steps
+        max_steps = max(1, int(training_examples / effective_batch_size * args.epochs))
+        print(f"Total tokens: {total_tokens}, Training examples: {training_examples}, Max steps: {max_steps}")
+    else:
+        # For quantized training, use full examples without constant length
+        seq_length = min(max([len(tokenizer.encode(ex["text"])) for ex in datasets["train"]]), args.seq_length)
+        print(f"Using sequence length: {seq_length}")
+        train_dataset = datasets["train"].map(
+            lambda x: tokenize(x["text"], tokenizer, max_length=seq_length),
+            remove_columns=datasets["train"].column_names,
+        )
+        validation_dataset = datasets["validation"].map(
+            lambda x: tokenize(x["text"], tokenizer, max_length=seq_length),
+            remove_columns=datasets["validation"].column_names,
+        )
+        effective_batch_size = args.batch_size * args.gradient_accumulation_steps
+        training_examples = len(train_dataset)
+        max_steps = max(1, int(training_examples / effective_batch_size * args.epochs))
+        print(f"Training examples: {training_examples}, Max steps: {max_steps}")
     return train_dataset, validation_dataset, max_steps
 
 
@@ -175,10 +221,17 @@ def init_model(args, tokenizer):
         param = embedding_layer.weight
         param.data = param.data.to(torch.float32)
         peft_config = LoraConfig(
-            r=16,
+            r=64,
             lora_alpha=32,
-            lora_dropout=0.1,
-            target_modules=["q_proj", "v_proj"],
+            lora_dropout=0.05,
+            target_modules=["q_proj",
+                            "k_proj",
+                            "v_proj",
+                            "o_proj",
+                            "gate_proj",
+                            "up_proj",
+                            "down_proj",
+                            "lm_head",],
             bias="none",
             task_type="CAUSAL_LM",
             modules_to_save=["embed_tokens"],
@@ -240,10 +293,18 @@ def main():
     print_gpu()
     ensure_directories()
     datasets, freq2cans = load_datasets(args)
+    if args.quantize:
+        assert not args.add_special_tokens, "LoRA training not supported with special tokens to be added."
+        print("Using LoRA, removing sep from data.")
+        datasets = {k: remove_sep(v) for k, v in datasets.items()}
     tokenizer = init_tokenizer(args.model_checkpoint, args.add_special_tokens)
     train_dataset, validation_dataset, max_steps = prepare_datasets(datasets, tokenizer, args)
-    print("first training example:", train_dataset.dataset[0])
-    print("first validation example:", validation_dataset.dataset[0])
+    if args.quantize:
+        print("first training example:", train_dataset[0])
+        print("first validation example:", validation_dataset[0])
+    else:
+        print("first training example:", train_dataset.dataset[0])
+        print("first validation example:", validation_dataset.dataset[0])
     
     output_dir = f"{args.output_dir}/{args.dataset_name}_split_{args.split}_size_{args.n_train_samples}_epochs_{args.epochs}"
     if args.shuffle_data:
@@ -256,7 +317,7 @@ def main():
         print(f"saved canaries to: {canaries_path}")
     
     # handle output directory exists
-    if os.path.exists(output_dir):
+    if os.path.exists(os.path.join(output_dir, "training_args.bin")):
         if args.override:
             print(f"Warning: Model {output_dir} already exists. Training will override.")
         else:

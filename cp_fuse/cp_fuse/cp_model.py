@@ -26,8 +26,10 @@ def rlogits(logits):
 def combine_with_base(logits, base_logits, k=10):
     # softmax logits:
     probs = torch.softmax(logits, dim=-1)
-    divs =  probs * (logits - base_logits)
+    logits = F.log_softmax(logits, dim=-1)
+    base_logits = F.log_softmax(base_logits, dim=-1)
 
+    divs =  probs * (logits - base_logits)
     # compute kth largest div using torch.kthvalue
     kth_largest_div = -torch.kthvalue(-divs, k+1, dim=-1).values.unsqueeze(-1)
 
@@ -55,6 +57,7 @@ class CPModel:
         model1: torch.nn.Module,
         model2: torch.nn.Module,
         base_model: torch.nn.Module = None,
+        base_model_const_logits: torch.Tensor = None,
         smooth_k: int = 10,
         grid_size: int = 10,
         verbose: bool = False,
@@ -87,6 +90,7 @@ class CPModel:
         self.use_minimum = use_minimum
         self.step_solve = step_solve
         self.uniform_smooth = uniform_smooth
+        self.base_model_const_logits = base_model_const_logits
         self.accuracy = []
 
         # Device management
@@ -428,7 +432,8 @@ class CPModel:
                 logits_base, past_key_values_base = self.model_forward(self.base_model, **input_ids_base)
             elif self.uniform_smooth:
                 logits_base = F.log_softmax(torch.zeros(logits1.shape, device=logits1.device), dim=-1)
-
+            elif self.base_model_const_logits is not None:
+                logits_base = self.base_model_const_logits.view(*([1] * (logits1.dim() - 1)), -1).expand_as(logits1)
 
             # Combine logits using optimized weights
             if step_count % step_solve == 0 or b0 is None:
@@ -605,6 +610,12 @@ class CPModel:
         else:
             logits1 = F.log_softmax(logits1, dim=-1)
             logits2 = F.log_softmax(logits2, dim=-1)
+        
+        # save logits
+        rand_id = torch.randint(0, 1000000, (1,)).item()
+        # torch.save(logits1, f"logits1_{rand_id}.pt")
+        # torch.save(logits2, f"logits2_{rand_id}.pt")
+        # exit(0)
 
         # Check if we're in grid search (b1 has more than 2 dimensions) or main loop
         if b1.dim() > 2:

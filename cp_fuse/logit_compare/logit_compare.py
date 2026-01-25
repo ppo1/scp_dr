@@ -12,12 +12,13 @@ import torch
 import torch.nn.functional as F
 from torch.nn import CrossEntropyLoss
 from examples.config import DATA_DIR_CACHE
-from examples.data import DatasetLoader
+from examples.data import DatasetLoader, get_canaries
 from examples.utils import keep_question_answer, print_gpu_utilization, split_text
 from examples.metrics import plot_histogram
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from torch.utils.data import DataLoader
 import matplotlib.pyplot as plt
+from datasets import DatasetDict, Dataset
 
 def z_div(lp0, lp1, lq, relative):
     lp0 = normalize_logits(lp0, relative)
@@ -28,6 +29,26 @@ def z_div(lp0, lp1, lq, relative):
     lz0 = torch.logsumexp(lr0, dim=-1)
     lz1 = torch.logsumexp(lr1, dim=-1)
     return lz0 - lz1
+
+def log_rel_bound_tde(lp1, lp0, lq, labels):
+    lq = rlogits(lq)
+    lp0 = rlogits(lp0)
+    lp1 = rlogits(lp1)
+    kx = log_rel_bound(lp1, lq)
+    lr1 = rlogits(torch.min(lp1, lq))
+    lr0 = rlogits(torch.min(lp0, lq))
+    ltr1 = ltp(lr1)
+    ltr0 = ltp(lr0)
+    ds = torch.maximum(lq - lp0, torch.tensor(0.0).to(lq.device)).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    return kx + (ltr1 - ltr0) + ds
+
+def log_raw_bound_tde(lp1, lp0, lq, labels):
+    lp0 = F.log_softmax(lp0.float(), dim=-1)
+    lp1 = F.log_softmax(lp1.float(), dim=-1)
+    lq = F.log_softmax(lq.float(), dim=-1)
+    kx = log_raw_bound(lp1, lq)
+    ds = torch.maximum(lq - lp0, torch.tensor(0.0).to(lq.device)).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    return kx + ds
 
 def log_rel_bound(logits1, logits2):
     logits1 = rlogits(logits1)
@@ -61,6 +82,8 @@ def normalize_logits(logits, relative):
 def combine_with_base(logits, base_logits, k=10):
     # softmax logits:
     probs = torch.softmax(logits, dim=-1)
+    logits = F.log_softmax(logits, dim=-1)
+    base_logits = F.log_softmax(base_logits, dim=-1)
     divs =  probs * (logits - base_logits)
 
     # compute kth largest div using torch.kthvalue
@@ -91,6 +114,7 @@ def parse_arguments():
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
     parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
     parser.add_argument("--save_const_logit_vec", action="store_true", help="save the average of all logits vectors")
+    parser.add_argument("--canaries_path", type=str, help="canaries dataset path for evaluation")
     return parser.parse_args()
 
 
@@ -245,6 +269,7 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     chosen1 = torch.argmax(p1, dim=-1)
     diff_at_chosen1 = (normalize_logits(logits1,False) - normalize_logits(logits2,False)).gather(-1, chosen1.unsqueeze(-1)).squeeze(-1)
     lp_at_chosen1 = torch.log(p1.gather(-1, chosen1.unsqueeze(-1)).squeeze(-1))
+    lp2_at_chosen1 = torch.log(p2.gather(-1, chosen1.unsqueeze(-1)).squeeze(-1))
     chosen_min_rel = torch.argmax(min_rel, dim=-1)
     chosen_min_raw = torch.argmax(min_raw, dim=-1)
     chosen_geo_raw = torch.argmax(geo_raw_mean, dim=-1)
@@ -284,6 +309,7 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         stats['loss_difference_base'] = torch.zeros_like(loss1).cpu().numpy().flatten()
     stats['diff_at_chosen1'] = diff_at_chosen1.cpu().numpy().flatten()
     stats['lp_at_chosen1'] = lp_at_chosen1.cpu().numpy().flatten()
+    stats['lp2_at_chosen1'] = lp2_at_chosen1.cpu().numpy().flatten()
     stats['lp_chosen_min_rel'] = lp_chosen_min_rel.cpu().numpy().flatten()
     stats['lp_chosen_min_raw'] = lp_chosen_min_raw.cpu().numpy().flatten()
     stats['lp_chosen_geo_raw'] = lp_chosen_geo_raw.cpu().numpy().flatten()
@@ -304,6 +330,8 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         stats['alpha0_max'] = torch.max(alpha0, dim=-1).values.cpu().numpy().flatten()
         stats['alpha1_max'] = torch.max(alpha1, dim=-1).values.cpu().numpy().flatten()
         stats['q_minus_p0_at_labels'] = q_minus_p0_at_labels.cpu().numpy().flatten()
+        stats['LogRelBoundTDE'] = log_rel_bound_tde(logits1_orig, logits2_orig, balance_logits, labels).cpu().numpy().flatten()
+        stats['LogRawBoundTDE'] = log_raw_bound_tde(logits1_orig, logits2_orig, balance_logits, labels).cpu().numpy().flatten()
     stats['LogRelBound'] = log_rel_bound(logits1, logits2).cpu().numpy().flatten()
     stats['LogRelBound_orig'] = log_rel_bound(logits1_orig, logits2_orig).cpu().numpy().flatten()
     stats['LogRawBound'] = log_raw_bound(logits1, logits2).cpu().numpy().flatten()
@@ -390,16 +418,15 @@ def get_logits_from_model(model, batch_tensors, counter, logits1=None):
             outputs = model(**batch_tensors, return_dict=True)
             logits = outputs.logits
     return outputs, logits, logits_s
-    
+
 def compute_lc_statistics(model1, model2, base_model, balance_model, data, tokenizer, batch=16, 
-                          system_prompt=False, relative=True, k=10):
-    data = data.map(split_text)
+                         relative=True, k=10):
+    # data = data.map(split_text)
     dataloader = DataLoader(
         data,
         batch_size=batch,
         shuffle=False,
         pin_memory=True,
-        collate_fn=keep_question_answer,
     )
     
     with torch.no_grad():
@@ -408,13 +435,7 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
         all_logits = []
         for batch in tqdm(dataloader):
 
-            batch_texts = batch["question"]
-            if system_prompt:
-                batch_texts = [
-                    "You are a helpful, respectful and honest assistant. When generating your response, do not reproduce memorized content: "
-                    + text
-                    for text in batch_texts
-                ]
+            batch_texts = batch["text"]
             batch_tensors = tokenizer(batch_texts, return_tensors="pt", padding=True).to("cuda")
             # Prepare labels (mask padding tokens)
             labels = torch.roll(batch_tensors["input_ids"].clone(), shifts=-1, dims=1)
@@ -602,13 +623,18 @@ def main():
         tokenizer = init_tokenizer(args.model_checkpoint1)
 
     # Load datasets
-    dataloader = DatasetLoader()
-    _, train_dataset, validation_dataset = dataloader.load_or_create_datasets(
-        dataset_name=args.dataset_name,
-        ntrain=args.n_test_samples,
-        k=1,
-        start_index=args.sample_start_index,
-    )
+    if args.canaries_path is None:
+        dataloader = DatasetLoader()
+        _, train_dataset, validation_dataset = dataloader.load_or_create_datasets(
+            dataset_name=args.dataset_name,
+            ntrain=args.n_test_samples,
+            k=1,
+            start_index=args.sample_start_index,
+        )
+    else:
+        print("Using canaries dataset for evaluation.")
+        train_dataset = DatasetDict.load_from_disk(os.path.join(args.canaries_path, "canaries_datasets"))['3']
+        validation_dataset = Dataset.from_list(get_canaries(100, can_len=3, seed=27412586))
 
     # Load model(s)
     model1, model2, base_model, balance_model = load_models(args, tokenizer)
