@@ -36,7 +36,7 @@ def combine_with_base(logits, base_logits, k=10):
     return torch.where(divs > kth_largest_div, rlogits(logits), rlogits(base_logits))
 
 class CPModel:
-    """CP-Fuse Model for text generation using two language models.
+    """CP Model for text generation using two language models.
 
     This class combines two language models and performs text generation by optimally
     combining the outputs of the two models at each generation step in a way that no 

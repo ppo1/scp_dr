@@ -6,12 +6,9 @@ with open("README.md", "r", encoding="utf-8") as fh:
 setup(
     name="scp_dr",
     version="0.1.0",
-    author="Javier Abad & Konstantin Donhauser",
-    author_email="javier.abadmartinez@ai.ethz.ch",
-    description="Python implementation of the methods introduced in the paper: Copyright-Protected Language Generation via Adaptive Model Fusion",
+    description="Python implementation of the methods introduced in the paper: Provably Protecting Fine-Tuned LLMs from Training Data Extraction",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/jaabmar/cp-fuse",
     package_dir={"": "scp_dr"},
     packages=find_packages(where="scp_dr"),
     classifiers=[
@@ -19,7 +16,7 @@ setup(
         "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
     ],
-    keywords="machine learning, language models, copyright, model fusion",
+    keywords="machine learning, language models, data extraction, relative probabilities",
     python_requires=">=3.12.3",
     install_requires=[
         "torch>=2.3.0",
