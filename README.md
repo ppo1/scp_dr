@@ -1,4 +1,4 @@
-# SCP-Delta_r: Improved Naf based aggregation for protection against training data extraction
+# SCP-$\Delta_r$: Improved Naf based aggregation for protection against training data extraction
 
 Provably Protecting Fine-Tuned LLMs from Training Data Extraction
 
