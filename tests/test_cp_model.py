@@ -2,7 +2,7 @@ import pytest
 import torch
 from unittest.mock import MagicMock
 from transformers import GenerationConfig
-from cp_fuse.cp_model import CPModel
+from scp_dr.cp_model import CPModel
 
 
 @pytest.fixture

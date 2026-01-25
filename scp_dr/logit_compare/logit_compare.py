@@ -95,7 +95,7 @@ def parse_arguments():
     """
     Parses command-line arguments for model evaluation configuration.
     """
-    parser = argparse.ArgumentParser(description="Evaluation script for CP_Fuse models")
+    parser = argparse.ArgumentParser(description="Evaluation script for scp_dr models")
     parser.add_argument("--model_checkpoint1", type=str, help="Path to the first model checkpoint")
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
     parser.add_argument("--model_for_tokenizer", type=str, help="Path to a model checkpoint used for tokenizer only")

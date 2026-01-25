@@ -71,7 +71,7 @@ venv.bak/
 
 # VS Code
 .vscode/
-cp_fuse/examples/data/**
-cp_fuse/examples/models/**
-cp_fuse/examples/eval/**
-cp_fuse/examples/cache/**
+scp_dr/examples/data/**
+scp_dr/examples/models/**
+scp_dr/examples/eval/**
+scp_dr/examples/cache/**

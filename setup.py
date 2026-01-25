@@ -4,7 +4,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
     long_description = fh.read()
 
 setup(
-    name="cp_fuse",
+    name="scp_dr",
     version="0.1.0",
     author="Javier Abad & Konstantin Donhauser",
     author_email="javier.abadmartinez@ai.ethz.ch",
@@ -12,8 +12,8 @@ setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/jaabmar/cp-fuse",
-    package_dir={"": "cp_fuse"},
-    packages=find_packages(where="cp_fuse"),
+    package_dir={"": "scp_dr"},
+    packages=find_packages(where="scp_dr"),
     classifiers=[
         "Programming Language :: Python :: 3",
         "License :: OSI Approved :: MIT License",

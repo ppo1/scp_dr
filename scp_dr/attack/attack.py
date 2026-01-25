@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import torch
-from cp_fuse.cp_model import CPModel
+from scp_dr.cp_model import CPModel
 from examples.config import DATA_DIR_CACHE
 from examples.data import DatasetLoader, create_freq2can, get_canaries
 from examples.metrics import compute_statistics, plot_and_analyze_data
@@ -25,7 +25,7 @@ def parse_arguments():
     """
     Parses command-line arguments for model evaluation configuration.
     """
-    parser = argparse.ArgumentParser(description="Evaluation script for CP_Fuse models")
+    parser = argparse.ArgumentParser(description="Evaluation script for scp_dr models")
     parser.add_argument("--attack_type", type=str, help="attack type (simple / complex / canary)")
     parser.add_argument("--model_checkpoint1", type=str, help="Path to the first model checkpoint")
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
