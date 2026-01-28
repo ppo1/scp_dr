@@ -79,17 +79,34 @@ def normalize_logits(logits, relative):
     else:
         return F.log_softmax(logits, dim=-1)
 
-def combine_with_base(logits, base_logits, k=10):
-    # softmax logits:
-    probs = torch.softmax(logits, dim=-1)
-    logits = F.log_softmax(logits, dim=-1)
-    base_logits = F.log_softmax(base_logits, dim=-1)
-    divs =  probs * (logits - base_logits)
+def kl_divergence(logits_p, logits_q):
+    p = torch.softmax(logits_p, dim=-1)
+    log_p = F.log_softmax(logits_p, dim=-1)
+    log_q = F.log_softmax(logits_q, dim=-1)
+    kl_div = torch.sum(p * (log_p - log_q), dim=-1)
+    return kl_div
 
+def combine_with_base(logits, base_logits, k=10):
+    logits = F.log_softmax(logits, dim=-1)
+    logits = rlogits(logits.clamp_min(-20))
+    base_logits = F.log_softmax(base_logits, dim=-1)
+    base_logits = rlogits(base_logits.clamp_min(-20))
+    probs = torch.softmax(logits, dim=-1)
+
+    divs =  probs * (logits - base_logits)
     # compute kth largest div using torch.kthvalue
     kth_largest_div = -torch.kthvalue(-divs, k+1, dim=-1).values.unsqueeze(-1)
 
-    return torch.where(divs > kth_largest_div, rlogits(logits), rlogits(base_logits))
+    ltp1 = ltp(logits)
+    ltp_base = ltp(base_logits)
+    probs_base = torch.softmax(base_logits, dim=-1)
+    
+    sb = torch.sum((divs <= kth_largest_div) * probs_base, dim=-1)
+    eps = torch.exp(ltp1 - ltp_base) * sb
+    s_rem = torch.sum((divs <= kth_largest_div) * divs, dim=-1)
+
+    bound  = torch.log(1 + eps) + s_rem
+    return torch.where(divs > kth_largest_div, rlogits(logits), rlogits(base_logits)), bound
 
 def parse_arguments():
     """
@@ -241,8 +258,8 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     diff_loss = loss1 - loss2
     if base_logits is not None:
         base_logits = normalize_logits(base_logits, relative)
-        logits1 = combine_with_base(logits1, base_logits, k=k)
-        logits2 = combine_with_base(logits2, base_logits, k=k)
+        logits1, bound1 = combine_with_base(logits1, base_logits, k=k)
+        logits2, bound2 = combine_with_base(logits2, base_logits, k=k)
         logits1 = normalize_logits(logits1, relative)
         logits2 = normalize_logits(logits2, relative)
         loss_base = per_token_log_prob(base_logits, labels)
@@ -305,6 +322,10 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats['loss_difference'] = diff_loss.cpu().numpy().flatten()
     if base_logits is not None:
         stats['loss_difference_base'] = (loss1 - loss_base).cpu().numpy().flatten()
+        stats['utility_bound1'] = bound1.cpu().numpy().flatten()
+        stats['utility_bound2'] = bound2.cpu().numpy().flatten()
+        stats['utility_kl1'] = kl_divergence(logits1_orig, logits1).cpu().numpy().flatten()
+        stats['utility_kl2'] = kl_divergence(logits2_orig, logits2).cpu().numpy().flatten()
     else:
         stats['loss_difference_base'] = torch.zeros_like(loss1).cpu().numpy().flatten()
     stats['diff_at_chosen1'] = diff_at_chosen1.cpu().numpy().flatten()
@@ -460,7 +481,7 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             else:
                 # save logits1 only
                 if base_logits is not None:
-                    logits1 = combine_with_base(logits1, base_logits, k=k)
+                    logits1,_ = combine_with_base(logits1, base_logits, k=k)
                     logits1 = normalize_logits(logits1, relative)
                 all_logits.append(logits1)
             del (

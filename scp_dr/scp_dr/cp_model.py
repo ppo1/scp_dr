@@ -24,10 +24,11 @@ def rlogits(logits):
     return logits - m
 
 def combine_with_base(logits, base_logits, k=10):
-    # softmax logits:
-    probs = torch.softmax(logits, dim=-1)
     logits = F.log_softmax(logits, dim=-1)
+    logits = rlogits(logits.clamp_min(-20))
     base_logits = F.log_softmax(base_logits, dim=-1)
+    base_logits = rlogits(base_logits.clamp_min(-20))
+    probs = torch.softmax(logits, dim=-1)
 
     divs =  probs * (logits - base_logits)
     # compute kth largest div using torch.kthvalue
