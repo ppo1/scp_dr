@@ -34,7 +34,7 @@ setup(
         "console_scripts": [
             "train=examples.train:main",
             "evaluate=examples.evaluate:main",
-            "logit_compare = logit_compare.logit_compare:main",
+            "examine_bounds = examine_bounds.examine_bounds:main",
             "attack = attack.attack:main",
         ],
     },

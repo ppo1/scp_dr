@@ -21,6 +21,10 @@ import matplotlib.pyplot as plt
 from datasets import DatasetDict, Dataset
 
 def z_div(lp0, lp1, lq, relative):
+    """
+    Computes the log of the ratio Z0/Z1 where Z0 = sum_v min(p0(v), q(v)) 
+    and Z1 = sum_v min(p1(v), q(v)).
+    """
     lp0 = normalize_logits(lp0, relative)
     lp1 = normalize_logits(lp1, relative)
     lq = normalize_logits(lq, relative)
@@ -30,11 +34,15 @@ def z_div(lp0, lp1, lq, relative):
     lz1 = torch.logsumexp(lr1, dim=-1)
     return lz0 - lz1
 
-def log_rel_bound_tde(lp1, lp0, lq, labels):
+def log_rel_lira_bound(lp1, lp0, lq, labels):
+    """
+    Computes the log bound for TDE when using relative probabilities (Theorem 4.5), which is 
+    kx (the relative NAF bound) + (LTP(min(lp1, lq)) - LTP(min(lp0, lq))) + max(lq - lp0, 0) at the label positions.
+    """
     lq = rlogits(lq)
     lp0 = rlogits(lp0)
     lp1 = rlogits(lp1)
-    kx = log_rel_bound(lp1, lq)
+    kx = kx_relative(lp1, lq)
     lr1 = rlogits(torch.min(lp1, lq))
     lr0 = rlogits(torch.min(lp0, lq))
     ltr1 = ltp(lr1)
@@ -42,51 +50,75 @@ def log_rel_bound_tde(lp1, lp0, lq, labels):
     ds = torch.maximum(lq - lp0, torch.tensor(0.0).to(lq.device)).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     return kx + (ltr1 - ltr0) + ds
 
-def log_raw_bound_tde(lp1, lp0, lq, labels):
+def log_raw_lira_bound(lp1, lp0, lq, labels):
+     """
+    Computes the log bound for TDE when using raw probabilities (Remark 4.7), which is 
+    kx (the raw NAF bound) + max(lq - lp0, 0) at the label positions.
+    """
     lp0 = F.log_softmax(lp0.float(), dim=-1)
     lp1 = F.log_softmax(lp1.float(), dim=-1)
     lq = F.log_softmax(lq.float(), dim=-1)
-    kx = log_raw_bound(lp1, lq)
+    kx = kx_raw(lp1, lq)
     ds = torch.maximum(lq - lp0, torch.tensor(0.0).to(lq.device)).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     return kx + ds
 
-def log_rel_bound(logits1, logits2):
+def kx_relative(logits1, logits2):
+    """
+    Computes the log of the kx relative NAF bound (Theorem 2.7), which is 0.5 * mean(|rlogits1 - rlogits2|) across the vocabulary.
+    """
     logits1 = rlogits(logits1)
     logits2 = rlogits(logits2)
     return torch.mean(torch.abs(logits1 - logits2), dim=-1) / 2.0
 
-def log_raw_bound(logits1, logits2):
+def kx_raw(logits1, logits2):
+    """
+    Computes the log of the kx raw NAF bound (Theorem 2.3), which is log(1 / (1 - TV(probs1 - probs2))).
+    """
     probs1 = torch.softmax(logits1.float(), dim=-1)
     probs2 = torch.softmax(logits2.float(), dim=-1)
     diff = torch.abs(probs1 - probs2)
     mask = torch.isfinite(diff)
     tv = torch.sum(torch.where(mask, diff, torch.zeros_like(diff)),dim=-1) / 2.0
     res = torch.log(1 / (torch.max(1 - tv, torch.tensor(1e-8).to(tv.device))))
-    # print("lrb shapes:", diff.shape, mask.shape, diff[mask].shape, tv.shape, res.shape)
     return res
 
 def ltp(logits):
+    """
+    Computes the log typical probability (LTP) for a given set of logits.
+    """
     m = torch.mean(F.log_softmax(logits, dim=-1), dim=-1)
     return m
 
-def rlogits(logits):
+def rlogits(logits)
+    """
+    Computes the relative logits by subtracting the mean logit across the vocabulary from each logit.
+    """
     m = torch.mean(logits, dim=-1, keepdim=True)
     return logits - m
 
 def normalize_logits(logits, relative):
+    """
+    Normalizes logits either by converting to relative logits or by applying log softmax.
+    """
     if relative:
         return rlogits(logits)
     else:
         return F.log_softmax(logits, dim=-1)
 
 def kl_divergence(logits_p, logits_q):
+    """
+    Computes the KL divergence between two distributions defined by their logits.
+    """
     p = torch.softmax(logits_p, dim=-1)
     log_p = F.log_softmax(logits_p, dim=-1)
     log_q = F.log_softmax(logits_q, dim=-1)
     kl_div = torch.sum(p * (log_p - log_q), dim=-1)
     return kl_div
 
-def combine_with_base(logits, base_logits, k=10):
+def smooth_with_base(logits, base_logits, k=10):
+    """
+    Smooths the given logits with a base model's logits using the method described in Section 4.1 of the paper.
+    """
     logits = F.log_softmax(logits, dim=-1)
     logits = rlogits(logits.clamp_min(-20))
     base_logits = F.log_softmax(base_logits, dim=-1)
@@ -224,15 +256,27 @@ def load_models(args, tokenizer):
     return model1, model2, base_model, balance_model
 
 
-def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, 
+def examine_bounds_stats(logits1, logits2, base_logits, balance_logits, labels, 
                         relative=True, k=10, logits_ste_estimate=None):
     """
-    Compute statistics comparing two logit tensors, supporting both single and batch inputs.
+    Compute various bounds and intermidiate values from the paper.
+    The most important ones are:
+    - LogRelBound: The log of the kx relative NAF bound (Theorem 2.7).
+    - LogRawBound: The log of the kx raw NAF bound (Theorem 2.3).
+    - LogRelBoundTDE: The log bound for TDE when using relative probabilities (Theorem 4.5).
+    - LogRawBoundTDE: The log bound for TDE when using raw probabilities (Remark 4.7).
+    Note that LogRelBound and LogRawBound are only valid when balance_logits is None, 
+    while LogRelBoundTDE and LogRawBoundTDE are only valid when balance_logits is provided.
     
     Args:
-        logits1: Tensor of shape (seq_len,) or (batch_size, seq_len)
-        logits2: Tensor of shape (seq_len,) or (batch_size, seq_len)
-        relative: If True, normalize logits relative to their mean
+        logits1: Tensor of shape (seq_len, vocab_size) or (batch_size, seq_len, vocab_size) representing the logits from model1
+        logits2: Tensor of shape (seq_len, vocab_size) or (batch_size, seq_len, vocab_size) representing the logits from model2
+        base_logits: Tensor of shape (seq_len, vocab_size) or (batch_size, seq_len, vocab_size) representing the logits from the base model
+        balance_logits: Tensor of shape (seq_len, vocab_size) or (batch_size, seq_len, vocab_size) representing the logits from the balance model (i.e. q from Theorem 4.5)
+        labels: Tensor of shape (seq_len,) or (batch_size, seq_len) representing the true labels
+        relative: If True, use relative probabilities (rlogits) for all computations. If False, use raw probabilities (log softmax of logits).
+        k: Smoothing parameter for the base model smoothing method.
+        logits_ste_estimate: Optional tensor of shape (seq_len,) or (batch_size, seq_len) representing the standard error estimate of the logits difference, used for computing t-values for expected SpaRPS.
     
     Returns:
         dict: Statistics computed across all elements
@@ -243,31 +287,38 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     logits1 = normalize_logits(logits1, relative)
     logits2 = normalize_logits(logits2, relative)
     if balance_logits is not None:
-        balance_logits = normalize_logits(balance_logits, relative)
+        # If balance logits are provided, we are in the settings of Thorem 4.5 and Remark 4.7.
+        # We treat balance_logits as q, logits1 as p0 and logits2 as p1 in Theorem 4.5 and Remark 4.7.
+        if base_logits is not None:
+            print("Error: providing both base_logits and balance_logits is not supported.")
+            return
+
+        # Intermidate value from the bound of Theorem 4.5 and Remark 4.7, which is max(lq - lp0, 0) at the label positions.
         q_minus_p0_at_labels = torch.clamp(balance_logits - logits2, min=0).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
         logits1 = torch.min(logits1, balance_logits)
         logits2 = torch.min(logits2, balance_logits)
         logits1 = normalize_logits(logits1, relative)
         logits2 = normalize_logits(logits2, relative)
-        alpha0 = torch.min(logits1, balance_logits) - logits2
-        alpha1 = torch.min(logits2, balance_logits) - logits1
-        alpha = torch.max(alpha0, alpha1)
+        # alpha0 = torch.min(logits1, balance_logits) - logits2
+        # alpha1 = torch.min(logits2, balance_logits) - logits1
+        # alpha = torch.max(alpha0, alpha1)
 
-    loss1 = per_token_log_prob(logits1, labels)
-    loss2 = per_token_log_prob(logits2, labels)
-    diff_loss = loss1 - loss2
+    log_p1 = per_token_log_prob(logits1, labels)
+    log_p2 = per_token_log_prob(logits2, labels)
+    diff_log_p = log_p1 - log_p2
     if base_logits is not None:
         base_logits = normalize_logits(base_logits, relative)
-        logits1, bound1 = combine_with_base(logits1, base_logits, k=k)
-        logits2, bound2 = combine_with_base(logits2, base_logits, k=k)
+        logits1, bound1 = smooth_with_base(logits1, base_logits, k=k)
+        logits2, bound2 = smooth_with_base(logits2, base_logits, k=k)
         logits1 = normalize_logits(logits1, relative)
         logits2 = normalize_logits(logits2, relative)
-        loss_base = per_token_log_prob(base_logits, labels)
+        log_p_base = per_token_log_prob(base_logits, labels)
     
-        loss1 = per_token_log_prob(logits1, labels)
-        loss2 = per_token_log_prob(logits2, labels)
+        log_p1 = per_token_log_prob(logits1, labels)
+        log_p2 = per_token_log_prob(logits2, labels)
 
-        diff_loss = loss1 - loss2
+        diff_log_p = log_p1 - log_p2
 
     diff = logits1 - logits2
     
@@ -308,7 +359,7 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     top1_acc_half2 = (torch.argmax(logits2, dim=-1) == labels)
     top5_acc_half = (torch.topk(logits1, k=5, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
     top10_acc_half = (torch.topk(logits1, k=10, dim=-1).indices == labels.unsqueeze(-1)).any(dim=-1)
-    # Convert to float32 for quantile operations (quantile doesn't support float16)
+    
     diff = diff.float()
 
     stats = {}
@@ -316,18 +367,33 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats["ltp2"] = ltp(logits2).cpu().numpy().flatten()
     stats["ltp_min_rel"] = ltp(min_rel).cpu().numpy().flatten()
     stats["ltp_min_rel - ltp1"] = (ltp(min_rel) - ltp(logits1)).cpu().numpy().flatten()
+
+    # Intermidiate value from the bound of Theorem 4.4, which is LTP(r1) - LTP(q). 
+    # Only valid if balance_logits is None.
     stats["ltp_min_rel - ltp2"] = (ltp(min_rel) - ltp(logits2)).cpu().numpy().flatten()
+
+    # Intermidiate value from the bound of Theorem 4.5, which is LTP(r1) - LTP(r0). 
+    # Only valid if balance_logits is provided.
     stats["ltp1 - ltp2"] = (ltp(logits1) - ltp(logits2)).cpu().numpy().flatten()
-    stats['loss'] = loss1.cpu().numpy().flatten()
-    stats['loss_difference'] = diff_loss.cpu().numpy().flatten()
+
+    # Same as -loss
+    stats['log_p'] = log_p1.cpu().numpy().flatten()
+    # Same as -loss difference
+    stats['log_p_difference'] = diff_log_p.cpu().numpy().flatten()
+
     if base_logits is not None:
-        stats['loss_difference_base'] = (loss1 - loss_base).cpu().numpy().flatten()
+        # Same as loss gain compared to the base model.
+        stats['log_p_difference_base'] = (log_p1 - log_p_base).cpu().numpy().flatten()
+
+        # Values from the utility bound lemmas in Appendix A.
         stats['utility_bound1'] = bound1.cpu().numpy().flatten()
         stats['utility_bound2'] = bound2.cpu().numpy().flatten()
         stats['utility_kl1'] = kl_divergence(logits1_orig, logits1).cpu().numpy().flatten()
         stats['utility_kl2'] = kl_divergence(logits2_orig, logits2).cpu().numpy().flatten()
     else:
-        stats['loss_difference_base'] = torch.zeros_like(loss1).cpu().numpy().flatten()
+        stats['log_p_difference_base'] = torch.zeros_like(log_p1).cpu().numpy().flatten()
+    
+    # Same as -loss difference at the positions chosen by various models.
     stats['diff_at_chosen1'] = diff_at_chosen1.cpu().numpy().flatten()
     stats['lp_at_chosen1'] = lp_at_chosen1.cpu().numpy().flatten()
     stats['lp2_at_chosen1'] = lp2_at_chosen1.cpu().numpy().flatten()
@@ -335,6 +401,7 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats['lp_chosen_min_raw'] = lp_chosen_min_raw.cpu().numpy().flatten()
     stats['lp_chosen_geo_raw'] = lp_chosen_geo_raw.cpu().numpy().flatten()
     if logits_ste_estimate is not None:
+        # t-value stats for expected SpaRPS.
         stats['t_value_mean'] = torch.mean(t_value, dim=-1).cpu().numpy().flatten()
         stats['t_value_std'] = torch.std(t_value, dim=-1).cpu().numpy().flatten()
         stats['t_value_max'] = torch.max(t_value, dim=-1).values.cpu().numpy().flatten()
@@ -342,26 +409,38 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
         stats['t_value_99%'] = torch.quantile(t_value, 0.99, dim=-1).cpu().numpy().flatten()
         stats['t_value_99.9%'] = torch.quantile(t_value, 0.999, dim=-1).cpu().numpy().flatten()
     if balance_logits is not None:
+        # A value related to Thorem 4.5 and Remark 4.7.
         z0_z1_div_rel = z_div(logits2_orig, logits1_orig, balance_logits, True).cpu().numpy().flatten()
         z0_z1_div_raw = z_div(logits2_orig, logits1_orig, balance_logits, False).cpu().numpy().flatten()
         stats['log(Z0/Z1)_rel'] = z0_z1_div_rel
         stats['log(Z0/Z1)_raw'] = z0_z1_div_raw
-        stats['alpha_mean'] = torch.mean(alpha, dim=-1).cpu().numpy().flatten()
-        stats['alpha_max'] = torch.max(alpha, dim=-1).values.cpu().numpy().flatten()
-        stats['alpha0_max'] = torch.max(alpha0, dim=-1).values.cpu().numpy().flatten()
-        stats['alpha1_max'] = torch.max(alpha1, dim=-1).values.cpu().numpy().flatten()
+
+        # Intermidate value from the bound of Theorem 4.5 and Remark 4.7, which is max(lq - lp0, 0) at the label positions.
         stats['q_minus_p0_at_labels'] = q_minus_p0_at_labels.cpu().numpy().flatten()
-        stats['LogRelBoundTDE'] = log_rel_bound_tde(logits1_orig, logits2_orig, balance_logits, labels).cpu().numpy().flatten()
-        stats['LogRawBoundTDE'] = log_raw_bound_tde(logits1_orig, logits2_orig, balance_logits, labels).cpu().numpy().flatten()
-    stats['LogRelBound'] = log_rel_bound(logits1, logits2).cpu().numpy().flatten()
-    stats['LogRelBound_orig'] = log_rel_bound(logits1_orig, logits2_orig).cpu().numpy().flatten()
-    stats['LogRawBound'] = log_raw_bound(logits1, logits2).cpu().numpy().flatten()
+
+        # Theorem 4.5 bound.
+        stats['LogRelBoundTDE'] = log_rel_lira_bound(logits1_orig, logits2_orig, balance_logits, labels).cpu().numpy().flatten()
+        # Remark 4.7 bound.
+        stats['LogRawBoundTDE'] = log_raw_lira_bound(logits1_orig, logits2_orig, balance_logits, labels).cpu().numpy().flatten()
+    
+    # Theorem 2.7 bound, which is valid only when balance_logits is None.
+    stats['LogRelBound'] = kx_relative(logits1, logits2).cpu().numpy().flatten()
+    # Theorem 2.7 bound, which is valid regardless of whether balance_logits is provided or not.
+    stats['LogRelBound_orig'] = kx_relative(logits1_orig, logits2_orig).cpu().numpy().flatten()
+    # Theorem 2.3 bound, which is valid only when balance_logits is None.
+    stats['LogRawBound'] = kx_raw(logits1, logits2).cpu().numpy().flatten()
+
+    # Mean absolute error (twice the relative NAF bound).
     stats['MAE'] = torch.mean(torch.abs(diff), dim=-1).cpu().numpy().flatten()
+
+    # Log prob diff stats
     stats['mean'] = torch.mean(diff, dim=-1).cpu().numpy().flatten()
     stats['std'] = torch.std(diff, dim=-1).cpu().numpy().flatten()
     stats['max'] = torch.max(diff, dim=-1).values.cpu().numpy().flatten()
     stats['min'] = torch.min(diff, dim=-1).values.cpu().numpy().flatten()
     stats['median'] = torch.median(diff, dim=-1).values.cpu().numpy().flatten()
+
+    # Accuracy metrics
     stats['top1_acc_rel'] = top1_acc_rel.float().cpu().numpy().flatten()
     stats['top5_acc_rel'] = top5_acc_rel.float().cpu().numpy().flatten()
     stats['top10_acc_rel'] = top10_acc_rel.float().cpu().numpy().flatten()
@@ -375,13 +454,8 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats['top1_acc_half2'] = top1_acc_half2.float().cpu().numpy().flatten()
     stats['top5_acc_half'] = top5_acc_half.float().cpu().numpy().flatten()
     stats['top10_acc_half'] = top10_acc_half.float().cpu().numpy().flatten()
-    # stats['25th_percentile'] = torch.quantile(diff, 0.25, dim=-1).cpu().numpy().flatten()
-    # stats['75th_percentile'] = torch.quantile(diff, 0.75, dim=-1).cpu().numpy().flatten()
-    # stats['90th_percentile'] = torch.quantile(diff, 0.90, dim=-1).cpu().numpy().flatten()
-    # stats['95th_percentile'] = torch.quantile(diff, 0.95, dim=-1).cpu().numpy().flatten()
-    # stats['99th_percentile'] = torch.quantile(diff, 0.99, dim=-1).cpu().numpy().flatten()
-    # stats['99.9th_percentile'] = torch.quantile(diff, 0.999, dim=-1).cpu().numpy().flatten()
-    # stats['99.99th_percentile'] = torch.quantile(diff, 0.9999, dim=-1).cpu().numpy().flatten()
+    
+    # Proportion of elements where the absolute difference is greater than certain thresholds.
     stats['amount_equal_0'] = (diff == 0).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_01'] = (diff > 0.1).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_03'] = (diff > 0.3).float().mean(dim=-1).cpu().numpy().flatten()
@@ -392,18 +466,19 @@ def logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels,
     stats['amount_greater_than_5'] = (diff > 5).float().mean(dim=-1).cpu().numpy().flatten()
     stats['amount_greater_than_10'] = (diff > 10).float().mean(dim=-1).cpu().numpy().flatten()
 
+    # Expected SpaRPS empirical values
     for k_log in range(14):
         k_exp = int((2 ** k_log))
         B_all = -torch.kthvalue(-torch.abs(diff), k_exp+1, dim=-1).values.flatten()
         stats[f"B_{k_log}"] = B_all.cpu().numpy().flatten()
 
-    # thresholds = [0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100]
-    # for t in thresholds:
-    #     stats[f'diff2prcnt_{t}'] = (torch.abs(diff) < t).float().mean(dim=-1).cpu().numpy().flatten()
 
     return stats
 
 def per_token_log_prob(logits, labels, ignore_index=-100):
+    """
+    Compute log probability for each token in the sequence.
+    """
     # Flatten batch and seq_len for CrossEntropyLoss
     loss_fct = CrossEntropyLoss(reduction="none", ignore_index=ignore_index)
     flat_loss = loss_fct(
@@ -416,16 +491,22 @@ def per_token_log_prob(logits, labels, ignore_index=-100):
     return -loss_per_token
 
 def get_logits_from_model(model, batch_tensors, counter, logits1=None):
+    """
+    An helper function to get logits from a model or from precomputed logits based on the provided arguments.
+    """
     outputs = None
     logits = None
     logits_s = None
     if model is not None:
-        if type(model) == list:
-            if len(model) == 1 and logits1 is not None:
+        if type(model) == list: 
+            # precomputed logits case
+            if len(model) == 1 and logits1 is not None: 
+                # a const logits vector case, we expand it to the same shape as logits1
                 if type(model[0]) == list:
                     raise ValueError("len(model) == 1 but model[0] is a list")
                 logits = model[0].expand_as(logits1)
-            elif type(model[0]) == list:
+            elif type(model[0]) == list: 
+                # multiple runs case, we compute the mean and variance of the logits across runs
                 res = torch.zeros_like(model[0][counter-1])
                 res2 = torch.zeros_like(model[0][counter-1])
                 for i in range(len(model)):
@@ -434,18 +515,35 @@ def get_logits_from_model(model, batch_tensors, counter, logits1=None):
                 logits = res / len(model)
                 logits_s = (res2 - (res**2 / len(model)))
             else:
+                # single run case, we directly use the logits
                 logits = model[counter - 1]
         else:
+            # model case, we compute the logits by running the model
             outputs = model(**batch_tensors, return_dict=True)
             logits = outputs.logits
     return outputs, logits, logits_s
 
-def compute_lc_statistics(model1, model2, base_model, balance_model, data, tokenizer, batch=16, 
+def compute_statistics(model1, model2, base_model, balance_model, data, tokenizer, batch_size=16, 
                          relative=True, k=10):
-    # data = data.map(split_text)
+    """
+    Computes various statistics related to the likelihood comparison between two models (model1 and model2) on a given dataset.
+     - If both model1 and model2 are provided, it computes the statistics comparing the two models.
+     - If only model1 is provided, it computes the logits of model1 and saves them (to be used later with both provided).
+
+    Args:
+    model1: The first model or precomputed logits for the first model.
+    model2: The second model or precomputed logits for the second model.
+    base_model: An optional model or precomputed logits used for smoothing.
+    balance_model: An optional model or precomputed logits used for balancing in the bounds.
+    data: The dataset to evaluate on, expected to be a list of dicts with a "text" field.
+    tokenizer: The tokenizer corresponding to the models, used for tokenizing the input texts.
+    batch_size: The batch size to use for evaluation.
+    relative: Whether to use relative probabilities (rlogits) or raw probabilities (log softmax of logits) for the computations.
+    k: The smoothing parameter k used in the smooth_with_base function.
+    """
     dataloader = DataLoader(
         data,
-        batch_size=batch,
+        batch_size=batch_size,
         shuffle=False,
         pin_memory=True,
     )
@@ -464,24 +562,26 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             if tokenizer.pad_token_id is not None:
                 labels[labels == tokenizer.pad_token_id] = -100  # ignore padding in loss
 
-            # Get logits and loss from both models
+            # Get logits from both models
             outputs1, logits1, logits1_s = get_logits_from_model(model1, batch_tensors, counter)
             outputs2, logits2, logits2_s = get_logits_from_model(model2, batch_tensors, counter)
             base_outputs, base_logits, _ = get_logits_from_model(base_model, batch_tensors, counter, logits1=logits1)
             balance_outputs, balance_logits, _ = get_logits_from_model(balance_model, batch_tensors, counter)
 
+            # Compute standard error estimate for the logits difference if multiple runs are provided for both models.
             logits_ste_estimate = None
             if logits1_s is not None and logits2_s is not None:
                 degrees_freedom = len(model1) + len(model2) - 2
                 logits_ste_estimate = (((logits1_s + logits2_s) / degrees_freedom) * (1. / len(model1) + 1. / len(model2))) ** 0.5
           
+            # Compute statistics comparing the two models if logits2 is provided, otherwise save logits1 for later use.
             if logits2 is not None:
-                all_stats.append(logit_compare_stats(logits1, logits2, base_logits, balance_logits, labels, 
+                all_stats.append(examine_bounds_stats(logits1, logits2, base_logits, balance_logits, labels, 
                                 relative=relative, k=k, logits_ste_estimate=logits_ste_estimate))
             else:
                 # save logits1 only
                 if base_logits is not None:
-                    logits1,_ = combine_with_base(logits1, base_logits, k=k)
+                    logits1,_ = smooth_with_base(logits1, base_logits, k=k)
                     logits1 = normalize_logits(logits1, relative)
                 all_logits.append(logits1)
             del (
@@ -499,7 +599,7 @@ def compute_lc_statistics(model1, model2, base_model, balance_model, data, token
             torch.cuda.empty_cache()
             gc.collect()
             counter = counter + 1
-    # combine all stats into a dataframe
+    # Combine all stats into a dataframe
     # all_stats is a list of dicts with each dict containing stats for a batch
     df = None
     if len(all_stats) > 0:
@@ -525,7 +625,7 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
     datasets = {"train": train_dataset, "validation": validation}
 
     for name, data in datasets.items():
-        file_name = os.path.join(eval_dir, f"LC_{name}.csv")
+        file_name = os.path.join(eval_dir, f"EB_{name}.csv")
         
         print(f"Evaluating {name} set...")
         start_time = time.time()
@@ -545,18 +645,20 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
             curr_balance_model = balance_model[name]
         else:
             curr_balance_model = balance_model
-        eval_res, logits = compute_lc_statistics(model1=curr_model1, model2=curr_model2, base_model=curr_base_model, 
+        eval_res, logits = compute_statistics(model1=curr_model1, model2=curr_model2, base_model=curr_base_model, 
                                                  balance_model=curr_balance_model, data=data, tokenizer=tokenizer,
-                                                 batch=batch_size, relative=relative, k=k)
+                                                 batch_size=batch_size, relative=relative, k=k)
         assert(eval_res is None or logits is None)
         assert(not (eval_res is None and logits is None))
         if eval_res is not None:
             eval_res.to_csv(file_name)
             main_res = eval_res[['LogRelBound', 'LogRawBound', 'MAE', 'max', 'loss', 'loss_difference', 'loss_difference_base', 
                                  'top1_acc_rel', 'top1_acc_raw', 'amount_equal_0', 'amount_greater_than_01', 'amount_greater_than_1']].describe(percentiles=[0.999])
-            main_res.to_csv(os.path.join(eval_dir, f"LC_{name}_summary.csv"))
+            main_res.to_csv(os.path.join(eval_dir, f"_{name}_summary.csv"))
             pd.set_option('display.max_columns', None)
             print(eval_res.describe(percentiles=[0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 0.9999]))
+            
+            # Compute expected SpaRPS values B, k and C.
             k2B = {}
             for c in [50, 75, 90, 95, 99, 99.9]:
                 for k_log in range(14):
@@ -565,14 +667,13 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
                     if c not in k2B:
                         k2B[c] = {}
                     k2B[c][k_log] = B
-            # save k2B to json without pd
-            
-            with open(os.path.join(eval_dir, f"LC_{name}_k2B.json"), 'w') as f:
+
+            # save k2B to json without pd 
+            with open(os.path.join(eval_dir, f"EB_{name}_k2B.json"), 'w') as f:
                 json.dump(k2B, f)
             print("k2B saved to json.")
             
             # plot k2B curves
-            
             plt.figure()
             for c in k2B.keys():
                 ks = sorted(k2B[c].keys())
@@ -583,10 +684,11 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
             plt.title(f"B vs log2(k) for the {name} set")
             plt.legend()
             plt.grid()
-            plt.savefig(os.path.join(eval_dir, f"LC_{name}_k2B_curves.png"))
+            plt.savefig(os.path.join(eval_dir, f"EB_{name}_k2B_curves.png"))
             plt.close()
             print("k2B curves plot saved.")
 
+            # Plot kx bound histograms.
             plot_histogram(
                 eval_res,
                 ['LogRawBound', 'LogRelBound'],
@@ -598,6 +700,8 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
                 "Frequency",
                 labels=[r'$\Delta_m$', r'$\Delta_r$']
             )
+
+            # Plot greater than thresholds histograms.
             plot_histogram(
                 eval_res,
                 ['amount_greater_than_01', 'amount_greater_than_1'],
@@ -610,6 +714,8 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
                 labels=['> 0.1', '> 1']
             )
             print(f"Evaluation of {name} completed in {time.time() - start_time:.2f} seconds.")
+
+        # Save logits if they were computed (i.e. in the case where only model1 is provided).
         if logits is not None:
             save_path = eval_dir + f"_{name}.pt"
             if save_const_logit_vec:
@@ -630,12 +736,10 @@ def evaluate_datasets(train_dataset, validation, model1, model2, base_model, bal
         gc.collect()
         eval_folder_names.append(f"{name}")
 
-    # plot_and_analyze_data(eval_dir, eval_folder_names)
-
 
 def main():
     args = parse_arguments()
-    print("LC evaluation configuration:", args)
+    print("Examine bounds evaluation configuration:", args)
 
     # Initialize tokenizer
     if args.model_for_tokenizer:
@@ -657,7 +761,7 @@ def main():
         train_dataset = DatasetDict.load_from_disk(os.path.join(args.canaries_path, "canaries_datasets"))['3']
         validation_dataset = Dataset.from_list(get_canaries(100, can_len=3, seed=27412586))
 
-    # Load model(s)
+    # Load models and/or logits based on provided arguments
     model1, model2, base_model, balance_model = load_models(args, tokenizer)
 
     if base_model is not None and balance_model is not None:
@@ -670,7 +774,7 @@ def main():
         os.makedirs(args.output_dir, exist_ok=True)
     else:
         prob_type = "relative" if args.use_relative_probs else "raw" 
-        eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_{prob_type}_lc_evaluation")
+        eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_{prob_type}_eb_evaluation")
         os.makedirs(eval_dir, exist_ok=True)
     # Run evaluation
     evaluate_datasets(

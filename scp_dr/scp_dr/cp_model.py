@@ -20,10 +20,16 @@ from transformers.generation.stopping_criteria import (
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 def rlogits(logits):
+    """
+    Computes the relative logits by subtracting the mean logit across the vocabulary from each logit.
+    """
     m = torch.mean(logits, dim=-1, keepdim=True)
     return logits - m
 
 def smooth_with_base(logits, base_logits, k=10):
+    """
+    Smooths the given logits with a base model's logits using the method described in Section 4.1 of the paper.
+    """
     logits = F.log_softmax(logits, dim=-1)
     logits = rlogits(logits.clamp_min(-20))
     base_logits = F.log_softmax(base_logits, dim=-1)
