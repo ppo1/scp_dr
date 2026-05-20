@@ -23,7 +23,7 @@ def rlogits(logits):
     m = torch.mean(logits, dim=-1, keepdim=True)
     return logits - m
 
-def combine_with_base(logits, base_logits, k=10):
+def smooth_with_base(logits, base_logits, k=10):
     logits = F.log_softmax(logits, dim=-1)
     logits = rlogits(logits.clamp_min(-20))
     base_logits = F.log_softmax(base_logits, dim=-1)
@@ -37,20 +37,35 @@ def combine_with_base(logits, base_logits, k=10):
     return torch.where(divs > kth_largest_div, rlogits(logits), rlogits(base_logits))
 
 class CPModel:
-    """CP Model for text generation using two language models.
+    """CP Model for text generation using two language models, 
+    and optionaly a base model for smoothing.
 
-    This class combines two language models and performs text generation by optimally
-    combining the outputs of the two models at each generation step in a way that no 
-    memorized training data is reproduced.
+    This class combines two language models and performs text generation by combining the 
+    output distributions of the two models at each generation step in a way that provably 
+    limits the ability of an attacker to extract training data.
 
     Attributes:
         model1 (torch.nn.Module): The first language model.
         model2 (torch.nn.Module): The second language model.
-        grid_size (int): The size of the grid for optimization.
-        verbose (bool): If True, prints detailed logs.
-        fixed_coef (Optional[float]): Fixed coefficients for the model combination.
-        step_solve (int): The number of steps between solving the optimization problem.
+        base_model (Optional[torch.nn.Module]): An optional base model for smoothing.
+        base_model_const_logits (Optional[torch.Tensor]): Optional constant logits for the base model. If provided, these logits will be used instead of computing logits from a base model.
+        uniform_smooth (bool): If True, uses uniform distribution for smoothing instead of a base model.
+        smooth_k (int): The number of top tokens which are not smoothed.
+        use_relative_probs (bool): If True, uses relative probabilities for combining models. If False, uses absolute probabilities.
+        use_kl_div (bool): If True, uses KL divergence for combining models. If False, uses max divergence.
+        grid_size (int): The size of the grid for optimization. Relevant only if use_kl_div=True.
+        fixed_coef (Optional[float]): Fixed coefficients for the model combination. Relevant only if use_kl_div=True.
+        step_solve (int): The number of steps between solving the optimization problem. Relevant only if use_kl_div=True.
         device (torch.device): The device on which models are located.
+        verbose (bool): If True, prints detailed logs.
+    
+    Variations from the paper can be achieved by setting the following parameters:
+        CP-∆ : Set use_kl_div=False, use_relative_probs=False.
+        CP-∆KL : Set use_kl_div=True, use_relative_probs=False, fixed_coef=0.5.
+        CP-FUSE : Set use_kl_div=True, use_relative_probs=False, fixed_coef=None (optimize coefficients).
+        CP-∆r : Set use_kl_div=False, use_relative_probs=True.
+        SCP-∆r-c : Set use_kl_div=False, use_relative_probs=True, provide base_model_const_logits.
+        SCP-∆r-b : Set use_kl_div=False, use_relative_probs=True, provide base_model.
     """
 
     def __init__(
@@ -59,39 +74,48 @@ class CPModel:
         model2: torch.nn.Module,
         base_model: torch.nn.Module = None,
         base_model_const_logits: torch.Tensor = None,
-        smooth_k: int = 10,
-        grid_size: int = 10,
-        verbose: bool = False,
-        fixed_coef: Optional[float] = None,
-        use_relative_probs: bool = False,
-        use_minimum: bool = False,
         uniform_smooth: bool = False,
+        smooth_k: int = 10,
+        use_relative_probs: bool = True,
+        use_kl_div: bool = False,
+        grid_size: int = 10,
+        fixed_coef: Optional[float] = None,
         step_solve: int = 1,
         device: Optional[torch.device] = None,
+        verbose: bool = False,
     ) -> None:
         """Initialize the CPModel with two language models.
 
         Args:
             model1 (torch.nn.Module): The first language model.
             model2 (torch.nn.Module): The second language model.
-            grid_size (int, optional): The size of the grid for optimization. Defaults to 10.
-            verbose (bool, optional): If True, prints detailed logs. Defaults to False.
-            fixed_coef (Optional[float]): Fixed coefficients for the model combination. Defaults to None.
-            step_solve (int, optional): The number of steps between solving the optimization problem. Defaults to 1.
+            base_model (Optional[torch.nn.Module]): An optional base model for smoothing.
+            base_model_const_logits (Optional[torch.Tensor]): Optional constant logits for the base model. If provided, these logits will be used instead of computing logits from a base model.
+            uniform_smooth (bool): If True, uses uniform distribution for smoothing instead of a base model.
+            smooth_k (int): The number of top tokens which are not smoothed.
+            use_relative_probs (bool): If True, uses relative probabilities for combining models. If False, uses absolute probabilities.
+            use_kl_div (bool): If True, uses KL divergence for combining models. If False, uses max divergence.
+            grid_size (int): The size of the grid for optimization. Relevant only if use_kl_div=True.
+            fixed_coef (Optional[float]): Fixed coefficients for the model combination. Relevant only if use_kl_div=True.
+            step_solve (int): The number of steps between solving the optimization problem. Relevant only if use_kl_div=True.
+            device (torch.device): The device on which models are located.
+            verbose (bool): If True, prints detailed logs.
         """
         self.config = model1.config
         self.model1 = model1
         self.model2 = model2
         self.base_model = base_model
-        self.smooth_k = smooth_k
-        self.grid_size = grid_size
-        self.verbose = verbose
-        self.fixed_coef = fixed_coef
-        self.use_relative_probs = use_relative_probs
-        self.use_minimum = use_minimum
-        self.step_solve = step_solve
-        self.uniform_smooth = uniform_smooth
         self.base_model_const_logits = base_model_const_logits
+        self.uniform_smooth = uniform_smooth
+        self.smooth_k = smooth_k
+        self.use_relative_probs = use_relative_probs
+        self.use_kl_div = use_kl_div
+        self.grid_size = grid_size
+        self.fixed_coef = fixed_coef
+        self.verbose = verbose
+        self.step_solve = step_solve
+        
+        
         self.accuracy = []
 
         # Device management
@@ -102,10 +126,16 @@ class CPModel:
         if next(self.model2.parameters()).device != self.device:
             self.model2.to(self.device)
             print(f"[INFO] Model 2 moved to device: {self.device}")
+        if self.base_model is not None:
+            if next(self.base_model.parameters()).device != self.device:
+                self.base_model.to(self.device)
+                print(f"[INFO] Base model moved to device: {self.device}")
             
         # Ensure models are in eval mode
         self.model1.eval()
         self.model2.eval()
+        if self.base_model is not None:
+            self.base_model.eval()
             
 
     @torch.no_grad()
@@ -131,6 +161,7 @@ class CPModel:
             logits_warper (Optional[LogitsProcessorList], optional): Logits processor for modifying logits. Defaults to None.
             grid_size (Optional[int], optional): Grid size for optimization. Defaults to None.
             parallelize (bool, optional): If True, performs parallel decoding for models. Defaults to False.
+            force_labels (torch.Tensor, optional): If provided, forces the generated tokens to match these labels at each step. Defaults to None.
             **model_kwargs: Additional keyword arguments passed to the model.
             
         Returns:
@@ -224,6 +255,13 @@ class CPModel:
 
         if generation_config.eos_token_id != self.model2.config.eos_token_id:
             raise ValueError("Mismatch eos token with model 2.")
+            
+        if self.base_model is not None:
+            if generation_config.pad_token_id != self.base_model.config.pad_token_id:
+                raise ValueError("Mismatch pad token with base model.")
+
+            if generation_config.eos_token_id != self.base_model.config.eos_token_id:
+                raise ValueError("Mismatch eos token with base model.")
 
         if input_ids is None:
             raise ValueError("input_ids cannot be None.")
@@ -362,6 +400,7 @@ class CPModel:
             return_dict_in_generate (bool, optional): If True, returns a GenerateDecoderOnlyOutput. Defaults to True.
             do_sample (bool, optional): If True, samples from the logits distribution. Defaults to False.
             parallelize (bool, optional): If True, performs parallel decoding for models. Defaults to False.
+            force_labels (torch.Tensor, optional): If provided, forces the generated tokens to match these labels at each step. Defaults to None.
             **model_kwargs: Additional keyword arguments.
 
         Returns:
@@ -393,6 +432,8 @@ class CPModel:
         if parallelize:
             stream1 = torch.cuda.Stream(device=self.device)
             stream2 = torch.cuda.Stream(device=self.device)
+            if self.base_model is not None:
+                stream_base = torch.cuda.Stream(device=self.device)
 
         # Start generation loop
         step_count = 0
@@ -410,6 +451,12 @@ class CPModel:
                 input_ids, attention_mask=attention_mask, past_key_values=past_key_values2, **model_kwargs
             )
 
+            logits_base = None
+            if self.base_model is not None:
+                input_ids_base = self.base_model.prepare_inputs_for_generation(
+                    input_ids, attention_mask=attention_mask, past_key_values=past_key_values_base, **model_kwargs
+                )
+            
             if parallelize:
                 # Asynchronous execution on separate CUDA streams
                 with torch.cuda.stream(stream1):
@@ -417,6 +464,10 @@ class CPModel:
 
                 with torch.cuda.stream(stream2):
                     logits2, past_key_values2 = self.model_forward(self.model2, **input_ids2)
+                
+                if self.base_model is not None:
+                    with torch.cuda.stream(stream_base):
+                        logits_base, past_key_values_base = self.model_forward(self.base_model, **input_ids_base)
 
                 # Synchronize streams to ensure both computations are complete
                 torch.cuda.synchronize(self.device)
@@ -424,13 +475,8 @@ class CPModel:
                 # Sequential execution
                 logits1, past_key_values1 = self.model_forward(self.model1, **input_ids1)
                 logits2, past_key_values2 = self.model_forward(self.model2, **input_ids2)
-            
-            logits_base = None
-            if self.base_model is not None:
-                input_ids_base = self.base_model.prepare_inputs_for_generation(
-                    input_ids, attention_mask=attention_mask, past_key_values=past_key_values_base, **model_kwargs
-                )
-                logits_base, past_key_values_base = self.model_forward(self.base_model, **input_ids_base)
+                if self.base_model is not None:
+                    logits_base, past_key_values_base = self.model_forward(self.base_model, **input_ids_base)
             elif self.uniform_smooth:
                 logits_base = F.log_softmax(torch.zeros(logits1.shape, device=logits1.device), dim=-1)
             elif self.base_model_const_logits is not None:
@@ -490,7 +536,7 @@ class CPModel:
                 )
 
             step_count += 1
-            del logits1, logits2
+            del logits1, logits2, logits_base
 
         if self.verbose:
             total_elapsed_time = time.time() - start_time
@@ -500,7 +546,7 @@ class CPModel:
                 f"in {total_elapsed_time:.2f} seconds."
             )
 
-        del past_key_values1, past_key_values2
+        del past_key_values1, past_key_values2, past_key_values_base
         torch.cuda.empty_cache()
         gc.collect()
 
@@ -567,11 +613,12 @@ class CPModel:
             path_logprob1 (torch.Tensor): Accumulated log probabilities for model1.
             path_logprob2 (torch.Tensor): Accumulated log probabilities for model2.
             grid_size (int): Grid size for optimization.
+            logits_base (torch.Tensor): Logits from the base model for smoothing. If None, no smoothing is applied.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Optimal b0, b1, b2 weights.
         """
-        if self.fixed_coef is not None:
+        if self.fixed_coef is not None or self.use_kl_div == False:
             b0 = torch.zeros_like(path_logprob1)
             b1 = self.fixed_coef * torch.ones_like(path_logprob1)
             b2 = (1 - self.fixed_coef) * torch.ones_like(path_logprob1)
@@ -597,13 +644,14 @@ class CPModel:
             b2 (torch.Tensor): Weight scalar b2.
             logits1 (torch.Tensor): Logits from model1.
             logits2 (torch.Tensor): Logits from model2.
+            logits_base (torch.Tensor): Logits from the base model for smoothing. If None, no smoothing is applied.
 
         Returns:
             torch.Tensor: Combined logits.
         """
         if logits_base is not None:
-            logits1 = combine_with_base(logits1, logits_base, self.smooth_k)
-            logits2 = combine_with_base(logits2, logits_base, self.smooth_k)
+            logits1 = smooth_with_base(logits1, logits_base, self.smooth_k)
+            logits2 = smooth_with_base(logits2, logits_base, self.smooth_k)
 
         if self.use_relative_probs:
             logits1 = rlogits(logits1)
@@ -611,12 +659,6 @@ class CPModel:
         else:
             logits1 = F.log_softmax(logits1, dim=-1)
             logits2 = F.log_softmax(logits2, dim=-1)
-        
-        # save logits
-        rand_id = torch.randint(0, 1000000, (1,)).item()
-        # torch.save(logits1, f"logits1_{rand_id}.pt")
-        # torch.save(logits2, f"logits2_{rand_id}.pt")
-        # exit(0)
 
         # Check if we're in grid search (b1 has more than 2 dimensions) or main loop
         if b1.dim() > 2:
@@ -629,10 +671,10 @@ class CPModel:
             if b0.dim() == 2:
                 b0 = b0.unsqueeze(1)  # [batch_size, 1, 1]
 
-            if self.use_minimum:
+            if self.use_kl_div:
+                combined_logits = b0 + b1 * logits1 + b2 * logits2
+            else: # For max divergence, we directly take the minimum of the logits without weighting
                 combined_logits = torch.min(logits1, logits2)
-            else:
-                combined_logits = b0 + b1 * logits1 + b2 * logits2  # [batch_size, grid_size^2, vocab_size]
         else:
             # Main loop case
             # Ensure b0, b1, b2 have shape [batch_size]
@@ -640,12 +682,12 @@ class CPModel:
             b1 = b1.squeeze(-1)  # [batch_size]
             b2 = b2.squeeze(-1)  # [batch_size]
 
-            if self.use_minimum:
-                combined_logits = torch.min(logits1, logits2)
-            else:
+            if self.use_kl_div:
                 combined_logits = (
                     b0.unsqueeze(-1) + b1.unsqueeze(-1) * logits1 + b2.unsqueeze(-1) * logits2
-                )  # [batch_size, vocab_size]
+                )
+            else: # For max divergence, we directly take the minimum of the logits without weighting
+                combined_logits = torch.min(logits1, logits2)
         combined_logits = combined_logits - torch.logsumexp(combined_logits, dim=-1, keepdim=True)
         return combined_logits
 
@@ -666,6 +708,7 @@ class CPModel:
             path_logprob1 (torch.Tensor): Accumulated log probabilities for model1.
             path_logprob2 (torch.Tensor): Accumulated log probabilities for model2.
             grid_size (int): Grid size for optimization.
+            logits_base (torch.Tensor): Logits from the base model for smoothing. If None, no smoothing is applied.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Optimal b0, b1, b2 weights.
@@ -742,6 +785,7 @@ class CPModel:
             logits2 (torch.Tensor): Logits from model2.
             path_logprob1 (torch.Tensor): Accumulated log probabilities for model1.
             path_logprob2 (torch.Tensor): Accumulated log probabilities for model2.
+            logits_base (torch.Tensor): Logits from the base model for smoothing. If None, no smoothing is applied.
 
         Returns:
             torch.Tensor: Computed loss.
