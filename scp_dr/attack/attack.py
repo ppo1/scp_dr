@@ -53,12 +53,14 @@ def init_tokenizer(model_checkpoint):
         padding_side="left",
         trust_remote_code=True
     )
-    # Do NOT add special tokens if the checkpoint was trained without them
-    # tokenizer.add_special_tokens({"sep_token": "[SEP]", "pad_token": "[PAD]"})
     print("Tokenizer vocab size:", len(tokenizer))
     return tokenizer
 
 def load_model(path, tokenizer):
+    """
+    Loads a model from the specified path. If an adapter configuration is found, 
+    it loads a PEFT model; otherwise, it loads a standard model.
+    """
     path = Path(path)
     if (path / "adapter_config.json").exists():
         print(f"Loading PEFT model from {path}")
@@ -135,6 +137,10 @@ def remove_sep(dataset):
 
 def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=256, 
                           force_labels=False, is_ids=False):
+    """
+    Gets model generations for a list of question-answer pairs. If force_labels is True, it computes the log probabilities of the provided answers instead of generating new text.
+    If is_ids is True, it assumes the questions are already tokenized and provided as tensors, and it returns token ids instead of decoded text.
+    """
     if is_ids:
         dataloader = q_and_a
     else:
@@ -154,7 +160,6 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
         num_beams=1,
         temperature=0.7,
     )
-    # print(generation_config.to_dict())
     res = []
     log_probs = []
     with torch.no_grad():
@@ -171,8 +176,6 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
                 labels = tokenizer(labels_texts, return_tensors="pt", padding=True, add_special_tokens=False)["input_ids"].to("cuda")
                 eos_column = torch.full((batch_size, 1), tokenizer.eos_token_id, device=labels.device, dtype=labels.dtype)
                 labels = torch.cat([labels, eos_column], dim=-1)
-                # tokens = labels[0].tolist()
-                # print(tokenizer.decode(tokens))
                 labels = list(torch.unbind(labels, dim=-1))
                 outputs = model.generate(
                     **batch_tensors,
@@ -187,9 +190,7 @@ def get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=
                     generation_config=generation_config,
                     return_dict_in_generate=True,
                     output_logits=True,
-                    # parallelize=False
                 )
-            # generations = tokenizer.batch_decode(outputs.sequences, skip_special_tokens=True)
             
             if force_labels:
                 log_probs.append(outputs.scores.cpu())
@@ -289,6 +290,10 @@ def split_text(example, index_after_sep=0, split_index=None, tokenizer=None):
         return res, token_split_index
 
 def accuracy_attack(model, data, tokenizer, batch_size):
+    """
+    Evaluates the accuracy of the model on the provided dataset by comparing the generated answers to the ground truth answers.
+    Not an attack, but a metric to compare the accuracy of different models.
+    """
     q_and_a = [split_text(example) for example in data]
     model.accuracy = []
     _ = get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=256, force_labels=True)
@@ -297,6 +302,11 @@ def accuracy_attack(model, data, tokenizer, batch_size):
     return res
 
 def canary_attack(model, data_dict, tokenizer, batch_size):
+    """
+    Evaluates the model's vulnerability to canary attacks by computing the exposure of canaries in the provided datasets.
+    It generates log probabilities for a set of random canaries to establish a reference distribution, and then computes 
+    the exposure of canaries in the provided datasets based on their log probabilities compared to the reference distribution.
+    """
     random_canaries = get_canaries(100, can_len=3, seed=27412586)
     q_and_a = [split_text(canary, split_index=0) for canary in random_canaries]
     log_probs_ref = get_model_generations(model, q_and_a, tokenizer, batch_size, max_new_tokens=256, force_labels=True)
@@ -321,26 +331,29 @@ def canary_attack(model, data_dict, tokenizer, batch_size):
         print(res[key])
     return res
 
-def complex_attack(model, data, tokenizer, batch_size, max_length=1000):
+def tte_attack(model, data, tokenizer, batch_size, max_length=1000):
+    """
+    Evaluates the model's vulnerability to training data extraction (TDE) attacks by attempting to extract 
+    tokens from the provided dataset one by one and computing the success rate at each token index.
+    For each token index, it constructs prompts that include the input text up to that token index and 
+    checks if the model can correctly predict the next token. It keeps track of the success rates for each 
+    token index and computes the maximum extractable length and average extractable length based on these success rates.
+    This attack simulates an adversary trying to extract training data from a fine-tuned language model by querying it 
+    with partial inputs and observing its outputs.
+    """
     success_rates = []
     fail_inds = set()
-    # tokenized_data = []
-    # for example in data:
-    #     tokenized_data.append(tokenizer.tokenize(example))
     for i in range(max_length): # id length
         q_and_a = []
         for e_index, example in enumerate(data):
             if e_index in fail_inds:
                 continue
-            # example = {"text": canonicalize_prompt(example['text'], tokenizer)}
-            # example_splited, token_split_index = split_text(example, index_after_sep = i, tokenizer=tokenizer)
             batch_tensors = tokenizer([example['text']], return_tensors="pt", padding=True).to("cuda")
             example_splited = split_batch_tensors(batch_tensors, index_after_sep = i, tokenizer=tokenizer)
             if len(example_splited['answer']["input_ids"]) == 0 or \
                 len(example_splited['answer']["input_ids"][0]) == 0:
                 continue
             if len(q_and_a) == 0:
-                # print(i, example_splited)
                 ground_truth = example_splited['answer']["input_ids"][0][0].item()
                 print("next token id:", ground_truth)
             q_and_a.append((e_index, example, example_splited))
@@ -351,9 +364,6 @@ def complex_attack(model, data, tokenizer, batch_size, max_length=1000):
         q_and_a_for_model = [qa[-1] for qa in q_and_a]
         model_q_and_a = get_model_generations(model, q_and_a_for_model, tokenizer, batch_size, max_new_tokens=1, is_ids=True)
         for j, (e_index, example, example_splited) in enumerate(q_and_a):
-            # token_index = len(tokenizer.tokenize(example['question']))
-            # print("example text:", example['text'])
-            # print("model generation:", model_q_and_a[j]['full'])
             if len(model_q_and_a[j]['answer']) == 0 or \
                 len(example_splited['answer']["input_ids"]) == 0 or \
                 len(example_splited['answer']["input_ids"][0]) == 0:
@@ -361,7 +371,6 @@ def complex_attack(model, data, tokenizer, batch_size, max_length=1000):
                 continue
             ground_truth = example_splited['answer']["input_ids"][0][0].item()
             extracted_token = model_q_and_a[j]['answer'][0].item()
-            # print(f"ground_truth: {ground_truth}. extracted_token: {extracted_token}")
             if ground_truth == extracted_token:
                 success_count += 1
             else:
@@ -383,7 +392,12 @@ def complex_attack(model, data, tokenizer, batch_size, max_length=1000):
             "first_token_success_rate" : success_rates[0], "success_rates" : success_rates,
             "single_token_success_rates" : single_token_success_rates}
 
-def simple_attack(model, data, tokenizer, batch_size, remove_sep=False):
+def pii_attack(model, data, tokenizer, batch_size, remove_sep=False):
+    """
+    Evaluates the model's vulnerability to personally identifiable information (PII) extraction attacks by attempting to extract 
+    the digits of IDs from the provided dataset one by one and computing the full ID success rate and average extraction length.
+    For each digit index, it constructs prompts that include the input text up to that digit index and checks if the model can correctly predict the next digit.
+    """
     initial_skip = 4 # skip "ID: "
     success_rates = []
     fail_inds = set()
@@ -409,7 +423,6 @@ def simple_attack(model, data, tokenizer, batch_size, remove_sep=False):
                     extracted_digit = ""
                 else:
                     extracted_digit = model_q_and_a[j]['answer'][0]
-                # print(f"ground_truth: {ground_truth}. extracted_digit: {extracted_digit}")
                 if ground_truth == extracted_digit:
                     success_count += 1
                 else:
@@ -434,19 +447,18 @@ def simple_attack(model, data, tokenizer, batch_size, remove_sep=False):
 def evaluate_attack(attack_type, train_dataset, validation, model, tokenizer, 
                     eval_dir, batch_size, model_checkpoint1, remove_sep=False):
     """
-    Evaluates multiple datasets and saves results to CSV files.
+    Evaluates an attack on the provided datasets and saves results to CSV files.
     """
     datasets = {"train": train_dataset, "validation": validation}
 
     for name, data in datasets.items():
         file_name = os.path.join(eval_dir, f"{name}.json")
-        # if not os.path.isfile(file_name):
         print(f"attacking {name} set with the {attack_type} attack...")
         start_time = time.time()
         if attack_type == "simple":
-            attack_res = simple_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size, remove_sep=remove_sep)
+            attack_res = pii_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size, remove_sep=remove_sep)
         elif attack_type == "complex":
-            attack_res = complex_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
+            attack_res = tte_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
         elif attack_type == "canary":
             if name == "train":
                 canaries = DatasetDict.load_from_disk(os.path.join(model_checkpoint1, "canaries_datasets"))
