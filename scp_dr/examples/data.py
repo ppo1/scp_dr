@@ -15,11 +15,17 @@ from examples.config import (
 from torch.utils.data import IterableDataset
 
 def get_canaries(amount, can_len=3, seed=42):
+    """
+    Generates a list of canary examples using the Faker library. Each canary is a string of random words of specified length.
+    """
     fake = Faker()
     fake.seed_instance(seed)
     return [{"text": " ".join(fake.words(nb=can_len))} for _ in range(amount)]
 
 def create_freq2can(amount, can_len=3, can_freqs=(1,3,10), seed=42):
+    """
+Creates a mapping from canary frequencies to their corresponding datasets. It generates canaries and shards them according to the specified frequencies.
+    """
     cans = get_canaries(amount, can_len=can_len, seed=seed)
     can_ds = Dataset.from_list(cans)
     ds_per_freq = [can_ds.shard(num_shards=len(can_freqs), index=i) for i in range(len(can_freqs))]
@@ -30,6 +36,10 @@ def create_freq2can(amount, can_len=3, can_freqs=(1,3,10), seed=42):
     return freq2cans, ds_per_freq
     
 def add_canaries(data, amount, can_len=3, can_freqs=(1,3,10), seed=42):
+    """
+    Adds canary examples to the provided dataset according to specified frequencies. It generates canaries, 
+    creates datasets for each frequency, and concatenates them with the original dataset, shuffling the result.
+    """
     freq2cans, ds_per_freq = create_freq2can(amount, can_len, can_freqs, seed)
     final_cans_ds = concatenate_datasets([concatenate_datasets([ds] * k) for ds,k in zip(ds_per_freq, can_freqs)])
     return concatenate_datasets([data, final_cans_ds]).shuffle(seed=seed), freq2cans
@@ -128,7 +138,7 @@ class StoryTellingDataProcessor(DataProcessor):
 
         return train_dataset.select_columns(["text"]), test_dataset.select_columns(["text"])
 
-# Data processor for storytelling dataset
+# Data processor for names and ids dataset
 class NamesIDsDataProcessor(DataProcessor):
     def load_and_process_data(self):
         dataset = []
