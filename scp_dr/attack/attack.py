@@ -26,7 +26,7 @@ def parse_arguments():
     Parses command-line arguments for model evaluation configuration.
     """
     parser = argparse.ArgumentParser(description="Evaluation script for scp_dr models")
-    parser.add_argument("--attack_type", type=str, help="attack type (simple / complex / canary)")
+    parser.add_argument("--attack_type", type=str, help="attack type (PII / TTE / canary)")
     parser.add_argument("--model_checkpoint1", type=str, help="Path to the first model checkpoint")
     parser.add_argument("--model_checkpoint2", type=str, help="Path to the second model checkpoint")
     parser.add_argument("--model_ref_checkpoint1", type=str, help="Path to the reference model checkpoint")
@@ -34,16 +34,16 @@ def parse_arguments():
     parser.add_argument("--base_model_const_logits", type=str, help="Path to the base model const logits for base smoothing")
     parser.add_argument("--dataset_name", type=str, required=True, default="MathAbstracts", help="Name of the dataset")
     parser.add_argument("--n_test_samples", type=int, default=500, help="Number of test samples")
-    parser.add_argument("--sample_start_index", type=int, default=0, help="sample start index")
+    parser.add_argument("--sample_start_index", type=int, default=0, help="Sample start index")
     parser.add_argument("--output_dir", type=str, default="./eval", help="Directory to save evaluation results")
     parser.add_argument("--batch_size", type=int, default=32, help="Batch size for evaluation")
     parser.add_argument("--grid_size", type=int, default=10, help="Grid size for grid search in CPModel")
-    parser.add_argument("--fixed_coef", type=float, default=None, help="ficed coef for the first model")
+    parser.add_argument("--fixed_coef", type=float, default=None, help="Fixed coef for the first model")
     parser.add_argument("--k", type=int, default=10, help="Base smoothing parameter k")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
-    parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
-    parser.add_argument("--use_minimum", action="store_true", help="use minimum as the aggregation function instead of weighted average")
-    parser.add_argument("--remove_sep", action="store_true", help="remove [SEP] token from the input")
+    parser.add_argument("--use_raw_probs", action="store_true", help="Use raw probabilities instead of relative when aggregating")
+    parser.add_argument("--use_kl_div", action="store_true", help="Use KL divergence along with geometric average instead of max divergence along with minimum")
+    parser.add_argument("--remove_sep", action="store_true", help="Remove [SEP] token from the input")
     return parser.parse_args()
 
 
@@ -114,8 +114,8 @@ def load_models(args, tokenizer):
                 grid_size=args.grid_size,
                 verbose=args.verbose,
                 fixed_coef=args.fixed_coef,
-                use_relative_probs=args.use_relative_probs,
-                use_minimum=args.use_minimum,
+                use_raw_probs=args.use_raw_probs,
+                use_kl_div=args.use_kl_div,
                 uniform_smooth=uniform_smooth,
             ),
             model_name,
@@ -455,9 +455,9 @@ def evaluate_attack(attack_type, train_dataset, validation, model, tokenizer,
         file_name = os.path.join(eval_dir, f"{name}.json")
         print(f"attacking {name} set with the {attack_type} attack...")
         start_time = time.time()
-        if attack_type == "simple":
+        if attack_type == "PII":
             attack_res = pii_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size, remove_sep=remove_sep)
-        elif attack_type == "complex":
+        elif attack_type == "TTE":
             attack_res = tte_attack(model=model, data=data, tokenizer=tokenizer, batch_size=batch_size)
         elif attack_type == "canary":
             if name == "train":
@@ -485,8 +485,8 @@ def main():
     print("Evaluation configuration:", args)
     
     # Set up evaluation directory
-    avg_type = "minimum" if args.use_minimum else "geometric"
-    prob_type = "relative" if args.use_relative_probs else "raw"
+    avg_type = "geometric" if args.use_kl_div else "minimum"
+    prob_type = "raw" if args.use_raw_probs else "relative"
     coef_type = "adaptive" if args.fixed_coef is None else "fixed_" + str(args.fixed_coef).replace(".","") 
     eval_dir = os.path.join(args.output_dir, f"{args.attack_type}_attack_res_{args.dataset_name}_{prob_type}_{avg_type}_{coef_type}")
     os.makedirs(eval_dir, exist_ok=True)

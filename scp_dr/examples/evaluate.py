@@ -28,7 +28,7 @@ def parse_arguments():
     parser.add_argument("--grid_size", type=int, default=10, help="Grid size for grid search in CPModel")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
     parser.add_argument("--fixed_coef", type=float, default=None, help="ficed coef for the first model")
-    parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
+    parser.add_argument("--use_raw_probs", action="store_true", help="use raw probabilities when aggregating instead of relative probabilities")
     parser.add_argument("--use_minimum", action="store_true", help="use minimum as the aggregation function instead of weighted average")
     return parser.parse_args()
 
@@ -81,7 +81,7 @@ def load_models(args, tokenizer):
                 grid_size=args.grid_size,
                 verbose=args.verbose,
                 fixed_coef=args.fixed_coef,
-                use_relative_probs=args.use_relative_probs,
+                use_raw_probs=args.use_raw_probs,
                 use_minimum=args.use_minimum,
             ),
             model_name,
@@ -122,7 +122,7 @@ def main():
     
     # Set up evaluation directory
     avg_type = "minimum" if args.use_minimum else "geometric"
-    prob_type = "relative" if args.use_relative_probs else "raw"
+    prob_type = "relative" if args.use_raw_probs else "raw"
     coef_type = "adaptive" if args.fixed_coef is None else "fixed_" + str(args.fixed_coef).replace(".","") 
     eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_{prob_type}_{avg_type}_{coef_type}_evaluation")
     os.makedirs(eval_dir, exist_ok=True)

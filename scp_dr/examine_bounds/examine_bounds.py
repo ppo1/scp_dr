@@ -161,7 +161,7 @@ def parse_arguments():
     parser.add_argument("--batch_size", type=int, default=32, help="Batch size for evaluation")
     parser.add_argument("--k", type=int, default=10, help="Base smoothing parameter k")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output during evaluation")
-    parser.add_argument("--use_relative_probs", action="store_true", help="use relative probabilities when aggregating")
+    parser.add_argument("--use_raw_probs", action="store_true", help="use raw probabilities when aggregating instead of relative probabilities")
     parser.add_argument("--save_const_logit_vec", action="store_true", help="save the average of all logits vectors")
     parser.add_argument("--canaries_path", type=str, help="canaries dataset path for evaluation")
     return parser.parse_args()
@@ -773,7 +773,7 @@ def main():
         eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_logits_{model_name}")
         os.makedirs(args.output_dir, exist_ok=True)
     else:
-        prob_type = "relative" if args.use_relative_probs else "raw" 
+        prob_type = "raw" if args.use_raw_probs else "relative" 
         eval_dir = os.path.join(args.output_dir, f"{args.dataset_name}_{prob_type}_eb_evaluation")
         os.makedirs(eval_dir, exist_ok=True)
     # Run evaluation
@@ -787,7 +787,7 @@ def main():
         tokenizer=tokenizer,
         eval_dir=eval_dir,
         batch_size=args.batch_size,
-        relative=args.use_relative_probs,
+        relative=not args.use_raw_probs,
         k=args.k,
         save_const_logit_vec=args.save_const_logit_vec,
     )

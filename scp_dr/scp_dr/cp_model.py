@@ -57,7 +57,7 @@ class CPModel:
         base_model_const_logits (Optional[torch.Tensor]): Optional constant logits for the base model. If provided, these logits will be used instead of computing logits from a base model.
         uniform_smooth (bool): If True, uses uniform distribution for smoothing instead of a base model.
         smooth_k (int): The number of top tokens which are not smoothed.
-        use_relative_probs (bool): If True, uses relative probabilities for combining models. If False, uses absolute probabilities.
+        use_raw_probs (bool): If True, uses raw probabilities for combining models. If False, uses relative probabilities.
         use_kl_div (bool): If True, uses KL divergence for combining models. If False, uses max divergence.
         grid_size (int): The size of the grid for optimization. Relevant only if use_kl_div=True.
         fixed_coef (Optional[float]): Fixed coefficients for the model combination. Relevant only if use_kl_div=True.
@@ -66,12 +66,12 @@ class CPModel:
         verbose (bool): If True, prints detailed logs.
     
     Variations from the paper can be achieved by setting the following parameters:
-        CP-∆ : Set use_kl_div=False, use_relative_probs=False.
-        CP-∆KL : Set use_kl_div=True, use_relative_probs=False, fixed_coef=0.5.
-        CP-FUSE : Set use_kl_div=True, use_relative_probs=False, fixed_coef=None (optimize coefficients).
-        CP-∆r : Set use_kl_div=False, use_relative_probs=True.
-        SCP-∆r-c : Set use_kl_div=False, use_relative_probs=True, provide base_model_const_logits.
-        SCP-∆r-b : Set use_kl_div=False, use_relative_probs=True, provide base_model.
+        CP-∆ : Set use_kl_div=False, use_raw_probs=True.
+        CP-∆KL : Set use_kl_div=True, use_raw_probs=True, fixed_coef=0.5.
+        CP-FUSE : Set use_kl_div=True, use_raw_probs=True, fixed_coef=None (optimize coefficients).
+        CP-∆r : Set use_kl_div=False, use_raw_probs=False.
+        SCP-∆r-c : Set use_kl_div=False, use_raw_probs=False, provide base_model_const_logits.
+        SCP-∆r-b : Set use_kl_div=False, use_raw_probs=False, provide base_model.
     """
 
     def __init__(
@@ -82,7 +82,7 @@ class CPModel:
         base_model_const_logits: torch.Tensor = None,
         uniform_smooth: bool = False,
         smooth_k: int = 10,
-        use_relative_probs: bool = True,
+        use_raw_probs: bool = False,
         use_kl_div: bool = False,
         grid_size: int = 10,
         fixed_coef: Optional[float] = None,
@@ -99,7 +99,7 @@ class CPModel:
             base_model_const_logits (Optional[torch.Tensor]): Optional constant logits for the base model. If provided, these logits will be used instead of computing logits from a base model.
             uniform_smooth (bool): If True, uses uniform distribution for smoothing instead of a base model.
             smooth_k (int): The number of top tokens which are not smoothed.
-            use_relative_probs (bool): If True, uses relative probabilities for combining models. If False, uses absolute probabilities.
+            use_raw_probs (bool): If True, uses raw probabilities for combining models. If False, uses relative probabilities.
             use_kl_div (bool): If True, uses KL divergence for combining models. If False, uses max divergence.
             grid_size (int): The size of the grid for optimization. Relevant only if use_kl_div=True.
             fixed_coef (Optional[float]): Fixed coefficients for the model combination. Relevant only if use_kl_div=True.
@@ -114,7 +114,7 @@ class CPModel:
         self.base_model_const_logits = base_model_const_logits
         self.uniform_smooth = uniform_smooth
         self.smooth_k = smooth_k
-        self.use_relative_probs = use_relative_probs
+        self.use_raw_probs = use_raw_probs
         self.use_kl_div = use_kl_div
         self.grid_size = grid_size
         self.fixed_coef = fixed_coef
@@ -659,12 +659,13 @@ class CPModel:
             logits1 = smooth_with_base(logits1, logits_base, self.smooth_k)
             logits2 = smooth_with_base(logits2, logits_base, self.smooth_k)
 
-        if self.use_relative_probs:
-            logits1 = rlogits(logits1)
-            logits2 = rlogits(logits2)
-        else:
+        if self.use_raw_probs:
             logits1 = F.log_softmax(logits1, dim=-1)
             logits2 = F.log_softmax(logits2, dim=-1)
+        else: # use relative probabilities
+            logits1 = rlogits(logits1)
+            logits2 = rlogits(logits2)
+            
 
         # Check if we're in grid search (b1 has more than 2 dimensions) or main loop
         if b1.dim() > 2:
