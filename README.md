@@ -1,10 +1,20 @@
-# CP-Fuse: Model Fusion for Copyright-Protected Language Generation
+# SCP-Δr: Improved NAF-based aggregation for protection against training data extraction
 
 [![arXiv](https://img.shields.io/badge/stat.ML-arXiv%3A2602.00688-B31B1B.svg)](https://arxiv.org/abs/2602.00688)
 [![Python 3.12.3](https://img.shields.io/badge/python-3.12.3-blue.svg)](https://python.org/downloads/release/python-3123/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Pytorch 2.3.0](https://img.shields.io/badge/pytorch-2.3.0-green.svg)](https://pytorch.org/)
 
+## TL;DR
+
+SCP-Δr is a NAF-based aggregation method for protecting fine-tuned LLMs against training data extraction (TDE) attacks while preserving utility.
+
+Key ideas:
+- Aggregate relative probabilities instead of raw probabilities
+- Smooth low-impact token deviations using a base model
+- Achieve substantially smaller theoretical bounds than previous methods
+- Empirically improve protection against TDE attacks compared to prior NAF-based methods
+- Preserve downstream utility
 
 * [Overview](#overview)
 * [Contents](#contents)
@@ -16,17 +26,19 @@
 
 ## Overview
 
-This repository contains the Python implementation of the paper [*"Provably Protecting Fine-Tuned LLMs from Training Data Extraction while Preserving Utility"*](https://arxiv.org/abs/2602.00688). introduced in **ICML 2026**.
+This repository contains the official implementation of the **ICML 2026** paper [*"Provably Protecting Fine-Tuned LLMs from Training Data Extraction while Preserving Utility"*](https://arxiv.org/abs/2602.00688). This repository builds upon the implementation from [cp_fuse](https://github.com/jaabmar/cp_fuse). 
+Several components, including `cp_model.py` and parts of the example scripts, were adapted and extended to support relative probabilities, smoothing, and the PII dataset. 
+The `attack.py` and `examine_bounds.py` modules are newly introduced in this repository and are used to evaluate different NAF-based methods.
 
 Fine-tuning large language models (LLMs) on sensitive datasets raises privacy concerns, as training data extraction (TDE) attacks can expose
 highly confidential information. Existing defenses against such attacks either lack formal privacy guarantees or incur substantial utility
-degradation. We observe that fine-tuning induces widespread probability shifts, yet preserving only a small subset of influential token-level deviations is sufficient; the remaining shifts can be aggressively smoothed with minimal impact on utility. Motivated by this insight, we propose SCP-∆r, a Near Access Freeness (NAF)-based algorithm that operates on relative probabilities and explicitly smooths low-impact tokens using a base model. SCP-∆r achieves orders-of-magnitude better theoretical bounds than existing NAF based methods and provides strong empirical protection against TDE attacks with minimal performance loss.
+degradation. We observe that fine-tuning induces widespread probability shifts, yet preserving only a small subset of influential token-level deviations is sufficient; the remaining shifts can be aggressively smoothed with minimal impact on utility. Motivated by this insight, we propose SCP-Δr, a Near Access Freeness (NAF)-based algorithm that operates on relative probabilities and explicitly smooths low-impact tokens using a base model. SCP-Δr achieves orders-of-magnitude better theoretical bounds than existing NAF-based methods and provides strong empirical protection against TDE attacks with minimal performance loss.
 
 ## Contents
 
 The `scp_dr` folder contains the core code of the package, organized into several subfolders.
 
-- **scp_dr/**: Core package containing the implementation of SCP-∆r, along with other NAF-based methods.
+- **scp_dr/**: Core package containing the implementation of SCP-Δr, along with other NAF-based methods.
 - **examine_bounds/**: A script that computes statistics about the bounds established in the paper.
 - **attack/**: Implementation of the attacks in the paper.
 - **examples/**: Example scripts to demonstrate the usage of training, evaluation, and data processing functions.
@@ -65,8 +77,8 @@ There are two ways to install the package:
 1. **Local Installation:**
    Start by cloning the repository from GitHub. Then, upgrade `pip` to its latest version and use the local setup files to install the package.
    ```bash
-   git clone https://https://github.com/ppo1/scp_dr.git
-   cd cp_fuse
+   git clone https://github.com/ppo1/scp_dr.git
+   cd scp_dr
    pip install --upgrade pip
    pip install -e .
    ```
@@ -83,6 +95,7 @@ The training script is accessible via the entry point `train`, which can be run 
 
 **Example Command**:
 
+Full fine-tuning:
 ```bash
 train \
     --model_checkpoint meta-llama/Llama-2-7b-hf \
@@ -99,6 +112,23 @@ train \
     --output_dir ./models
 ```
 
+LoRA fine-tuning:
+```bash
+train \
+    --model_checkpoint meta-llama/Llama-2-7b-hf \
+    --dataset_name NamesIDs \
+    --epochs 20 \
+    --seq_length 2048 \
+    --n_train_samples 3000 \
+    --num_splits 2 \
+    --split 1 \
+    --batch_size 64 \
+    --eval_freq 10 \
+    --learning_rate 5e-4 \
+    --quantize \
+    --output_dir ./models_lora
+```
+
 #### Training Arguments
 
 - `--model_checkpoint` (str): Path to the model checkpoint. Default is `meta-llama/Llama-2-7b-hf`.
@@ -111,7 +141,7 @@ train \
 - `--batch_size` (int): Batch size per training step.
 - `--neftune_noise_alpha` (float): Noise alpha for NEFTune. Default is None.
 - `--learning_rate` (float): Learning rate for training.
-- `--quantize` (flag): Enable 8-bit quantization (LoRA) if provided.
+- `--quantize` (flag): Enable 8-bit quantization and use LoRA if provided.
 - `--add_special_tokens` (flag): Add special tokens to the tokenizer if provided.
 - `--shuffle_data` (flag): Shuffle the training data if provided.
 - `--override` (flag): Overrides the training if model already exists if provided.
@@ -120,11 +150,11 @@ train \
 - `--save_freq` (int): Frequency (in epochs) to save model checkpoints.
 - `--eval_freq` (int): Frequency (in epochs) to evaluate the model.
 - `--output_dir` (str): Directory to save model checkpoints.
-- `--amount_canaries` (int): Amount of canaries to insert to the train set. Default is 0.
+- `--amount_canaries` (int): NUmber of canaries to insert into the train set. Default is 0.
 
 ### Attacks and Utility Evaluation
 
-The attacks and utility evaluation script is accessible via the entry point `attack`. This entry point corresponds to the `attack/attack.py` script and evaluates trained models on against specific attacks / utility evaluation, using either a single model or combining two models with SCP-∆r or other NAF-based methods.
+The attacks and utility evaluation script is accessible via the entry point `attack`. This entry point corresponds to the `attack/attack.py` script and evaluates trained models against specific attacks and utility metrics, using either a single model or combining two models with SCP-Δr or other NAF-based methods.
 
 **Example Commands**:
 
@@ -166,7 +196,7 @@ attack \
     --output_dir ./attack_res/canary_epochs_5_smooth
 ```
 
-Evaluate utility (top 1 accuracy:)
+Evaluate utility (top 1 accuracy):
 ```bash
 attack \
     --attack_type accuracy \
@@ -191,22 +221,22 @@ attack \
 - `--n_test_samples` (int): Number of test samples. Default is 500.
 - `--sample_start_index` (int): Sample start index. Default is 0.
 - `--batch_size` (int): Batch size for evaluation. Default is 32.
-- `--use_kl_div` (flag): Use KL divergence along with geometric average instead of max divergence along with minimum if provided (for CP-FUSE and CP-∆KL).
+- `--use_kl_div` (flag): Use KL divergence along with geometric average instead of max divergence along with minimum if provided (for CP-FUSE and CP-ΔKL).
 - `--grid_size` (int): Grid size for grid search when using CP-FUSE. Default is 10.
-- `--fixed_coef` (float): Fixed coef for the first model when using kl divergence.
+- `--fixed_coef` (float): Fixed coefficient for the first model when using kl divergence.
 - `--k` (int): Base smoothing parameter k. Default is 10.
-- `--use_raw_probs` (flag): Use raw probabilities instead of relative when aggregating (for CP-∆, CP-FUSE and CP-∆KL).
+- `--use_raw_probs` (flag): Use raw probabilities instead of relative when aggregating (for CP-Δ, CP-FUSE and CP-ΔKL).
 - `--remove_sep` (flag): Remove \[SEP\] token from the input.
 - `--verbose` (flag): Enable verbose output during evaluation if provided.
 - `--output_dir` (str): Directory to save evaluation results.
 
 Variations from the paper can be achieved by setting the following parameters:
-    CP-∆ : Set use_kl_div=False, use_raw_probs=True.
-    CP-∆KL : Set use_kl_div=True, use_raw_probs=True, fixed_coef=0.5.
-    CP-FUSE : Set use_kl_div=True, use_raw_probs=True, fixed_coef=None (optimize coefficients).
-    CP-∆r : Set use_kl_div=False, use_raw_probs=False.
-    SCP-∆r-c : Set use_kl_div=False, use_raw_probs=False, provide base_model_const_logits.
-    SCP-∆r-b : Set use_kl_div=False, use_raw_probs=False, provide base_model_checkpoint.
+- CP-Δ : Set use_kl_div=False, use_raw_probs=True.
+- CP-ΔKL : Set use_kl_div=True, use_raw_probs=True, fixed_coef=0.5.
+- CP-FUSE : Set use_kl_div=True, use_raw_probs=True, fixed_coef=None (optimize coefficients).
+- CP-Δr : Set use_kl_div=False, use_raw_probs=False.
+- SCP-Δr-c : Set use_kl_div=False, use_raw_probs=False, provide base_model_const_logits.
+- SCP-Δr-b : Set use_kl_div=False, use_raw_probs=False, provide base_model_checkpoint.
     
 
 ### Bounds Examination
@@ -258,7 +288,7 @@ examine_bounds \
 - `--sample_start_index` (int): Sample start index. Default is 0.
 - `--batch_size` (int): Batch size for evaluation. Default is 32.
 - `--k` (int): Base smoothing parameter k. Default is 10.
-- `--use_raw_probs` (flag): Use raw probabilities instead of relative when aggregating (for CP-∆, CP-FUSE and CP-∆KL).
+- `--use_raw_probs` (flag): Use raw probabilities instead of relative when aggregating (for CP-Δ, CP-FUSE and CP-ΔKL).
 - `--canaries_path` (str): canaries dataset path for evaluation. If provided, evaluates using the canary dataset instead of the original dataset.
 - `--verbose` (flag): Enable verbose output during evaluation if provided.
 - `--output_dir` (str): Directory to save evaluation results.
